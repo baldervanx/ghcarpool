@@ -40,7 +40,10 @@ router.post('/users', async (req: Request, res: Response) => {
 // PUT /api/v1/admin/users/:id
 router.put('/users/:id', async (req: Request, res: Response) => {
   const { id } = req.params;
-  const { name, isAdmin, shortName, commentMandatory } = req.body;
+  const { name, isAdmin, shortName, commentMandatory, active } = req.body;
+  if (active !== undefined && typeof active !== 'boolean') {
+    return void res.status(400).json({ error: 'active måste vara boolean' });
+  }
   try {
     const user = await prisma.user.update({
       where: { id },
@@ -49,6 +52,7 @@ router.put('/users/:id', async (req: Request, res: Response) => {
         ...(isAdmin !== undefined && { isAdmin }),
         ...(shortName !== undefined && { shortName }),
         ...(commentMandatory !== undefined && { commentMandatory }),
+        ...(active !== undefined && { active }),
       },
     });
     res.json(serializeUser(user));
@@ -79,11 +83,14 @@ router.get('/cars', async (_req, res: Response) => {
 
 // POST /api/v1/admin/cars
 router.post('/cars', async (req: Request, res: Response) => {
-  const { id, name, range = 0, order = 0, hasLog = true } = req.body;
+  const { id, name, range = 0, order = 0, hasLog = true, active } = req.body;
   if (!id) return void res.status(400).json({ error: 'id (reg-nummer, t.ex. "ABC123") krävs' });
   if (!name) return void res.status(400).json({ error: 'name (smeknamn) krävs' });
+  if (active !== undefined && typeof active !== 'boolean') {
+    return void res.status(400).json({ error: 'active måste vara boolean' });
+  }
   try {
-    const car = await prisma.car.create({ data: { id, name, range, order, hasLog } });
+    const car = await prisma.car.create({ data: { id, name, range, order, hasLog, ...(active !== undefined && { active }) } });
     res.status(201).json(serializeCar(car));
   } catch {
     res.status(409).json({ error: 'Bil med detta reg-nummer finns redan' });
@@ -92,7 +99,10 @@ router.post('/cars', async (req: Request, res: Response) => {
 
 // PUT /api/v1/admin/cars/:id
 router.put('/cars/:id', async (req: Request, res: Response) => {
-  const { name, range, order, hasLog } = req.body;
+  const { name, range, order, hasLog, active } = req.body;
+  if (active !== undefined && typeof active !== 'boolean') {
+    return void res.status(400).json({ error: 'active måste vara boolean' });
+  }
   try {
     const car = await prisma.car.update({
       where: { id: req.params.id },
@@ -101,6 +111,8 @@ router.put('/cars/:id', async (req: Request, res: Response) => {
         ...(range !== undefined && { range }),
         ...(order !== undefined && { order }),
         ...(hasLog !== undefined && { hasLog }),
+        ...(active !== undefined && { active }),
+        version: { increment: 1 },
       },
     });
     res.json(serializeCar(car));
@@ -168,6 +180,7 @@ router.put('/destinations/:id', async (req: Request, res: Response) => {
         ...(shortName !== undefined && { shortName }),
         ...(distance !== undefined && { distance }),
         ...(temporary !== undefined && { temporary: Boolean(temporary) }),
+        version: { increment: 1 },
       },
     });
     res.json(serializeDestination(dest));
@@ -202,21 +215,27 @@ router.delete('/destinations/:id', async (req: Request, res: Response) => {
 // GET /api/v1/admin/settings
 router.get('/settings', async (_req, res: Response) => {
   const s = await prisma.settings.findUnique({ where: { id: 'main' } });
-  res.json(s ? serializeSettings(s) : { cost_per_km: 1.0 });
+  res.json(s ? serializeSettings(s) : { cost_per_km: 1.0, version: 0, timezone: null });
 });
 
 // PUT /api/v1/admin/settings  (upsert)
 router.put('/settings', async (req: Request, res: Response) => {
-  const { cost_per_km, ...extra } = req.body;
+  const { cost_per_km, timezone, ...extra } = req.body;
+  if (timezone !== undefined && timezone !== null && typeof timezone !== 'string') {
+    return void res.status(400).json({ error: 'timezone måste vara text eller null' });
+  }
   const s = await prisma.settings.upsert({
     where: { id: 'main' },
     create: {
       id: 'main',
       costPerKm: cost_per_km ?? 1.0,
+      timezone: timezone ?? null,
       extra: Object.keys(extra).length ? extra : undefined,
     },
     update: {
       ...(cost_per_km !== undefined && { costPerKm: cost_per_km }),
+      ...(timezone !== undefined && { timezone: timezone ?? null }),
+      version: { increment: 1 },
       ...(Object.keys(extra).length && { extra }),
     },
   });

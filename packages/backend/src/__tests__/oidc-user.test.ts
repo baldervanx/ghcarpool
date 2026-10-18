@@ -14,7 +14,7 @@ import { readOidcSettings, safeReturnTo } from '../lib/oidc-config';
 const issuer = 'https://sso.example.com';
 const user = { id: 'LOCAL', email: 'local@example.com', isAdmin: false };
 const dbUser = {
-  ...user, name: '', shortName: '', commentMandatory: false, passwordHash: null, createdAt: new Date(),
+  ...user, name: '', shortName: '', commentMandatory: false, passwordHash: null, active: true, createdAt: new Date(),
 };
 const claims = { iss: issuer, sub: 'stable-subject', email: user.email, email_verified: true };
 const linkedIdentity = { issuer, subject: claims.sub, userId: user.id, user };

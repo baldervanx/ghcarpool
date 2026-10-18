@@ -6,6 +6,7 @@
     "dev:frontend": "pnpm --filter @ghcarpool/frontend dev",
     "dev:backend": "pnpm --filter @ghcarpool/backend dev",
     "build": "pnpm --filter @ghcarpool/frontend build && pnpm --filter @ghcarpool/backend build",
+    "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "lint": "pnpm -r lint"
   }

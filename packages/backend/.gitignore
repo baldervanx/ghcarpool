@@ -3,3 +3,4 @@ serviceAccount.json
 # Prisma Client is generated from prisma/schema.prisma.
 /src/generated/
 /generated/
+/node_modules.pnpm-bak/

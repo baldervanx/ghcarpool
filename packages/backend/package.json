@@ -8,6 +8,7 @@
     "generate": "prisma generate",
     "prebuild": "pnpm generate",
     "build": "tsc",
+    "typecheck": "tsc --noEmit",
     "start": "node dist/server.js",
     "db:seed": "tsx src/scripts/seed.ts",
     "db:reset": "tsx src/scripts/reset-db.ts",

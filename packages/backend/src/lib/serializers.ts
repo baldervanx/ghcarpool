@@ -31,6 +31,7 @@ export function serializeUser(u: PrismaUser) {
     isAdmin: u.isAdmin,
     shortName: u.shortName,
     commentMandatory: u.commentMandatory,
+    active: u.active,
   };
 }
 
@@ -41,6 +42,8 @@ export function serializeCar(c: PrismaCar) {
     id: c.id,
     name: c.name,
     range: c.range,
+    active: c.active,
+    version: c.version,
     order: c.order,
     hasLog: c.hasLog,
   };
@@ -55,6 +58,7 @@ export function serializeDestination(d: PrismaDestination) {
     shortName: d.shortName,
     distance: d.distance ?? undefined,
     temporary: d.temporary,
+    version: d.version,
   };
 }
 
@@ -63,6 +67,8 @@ export function serializeDestination(d: PrismaDestination) {
 export function serializeSettings(s: PrismaSettings) {
   return {
     cost_per_km: s.costPerKm,
+    version: s.version,
+    timezone: s.timezone,
     ...(s.extra as object | null ?? {}),
   };
 }

@@ -29,7 +29,7 @@ const keys = ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_CALLBACK_URL']
 const originalEnv = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 const publicUser = { id: 'NEWUSER', email: 'new-user@example.com', isAdmin: false };
 const dbUser = {
-  ...publicUser, name: '', shortName: '', commentMandatory: false, passwordHash: null, createdAt: new Date(),
+  ...publicUser, name: '', shortName: '', commentMandatory: false, passwordHash: null, active: true, createdAt: new Date(),
 };
 const upsert = jest.mocked(prisma.user.upsert);
 

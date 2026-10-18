@@ -16,6 +16,7 @@ model User {
   shortName        String   @default("")
   commentMandatory Boolean  @default(false)
   passwordHash     String?
+  active           Boolean  @default(true)
   createdAt        DateTime @default(now())
 
   bookingsMade  Booking[]       @relation("BookingByUser")
@@ -54,6 +55,8 @@ model Car {
   id      String  @id          // Reg-numret anges explicit, t.ex. "ABC123"
   name    String               // Smeknamn, t.ex. "Volvon"
   range   Int     @default(0)
+  active  Boolean @default(true)
+  version Int     @default(0)
   order   Int     @default(0)
   hasLog  Boolean @default(true)
 
@@ -70,6 +73,7 @@ model Destination {
   shortName String  @default("")
   distance  Int?
   temporary Boolean @default(false)  // true = skapad automatiskt, ej granskad av admin
+  version   Int     @default(0)
 
   bookings Booking[]
 }
@@ -78,6 +82,8 @@ model Settings {
   id         String  @id @default("main")
   costPerKm  Float   @default(1.0)
   extra      Json?
+  version    Int     @default(0)
+  timezone   String?
 }
 
 model DateCarBooking {
@@ -227,4 +233,50 @@ model CarInfo {
   owner            String?  // Fritext, ägarens namn/organisation
   insuranceCompany String?  // Fritext, försäkringsbolag
   updatedAt        DateTime @updatedAt
+}
+
+// ---- Durable operations ----
+
+model CommandPreview {
+  id                  String   @id @default(cuid())
+  actorId             String
+  clientId            String
+  kind                String
+  command             Json
+  contextHash         String
+  acknowledgementIds  Json
+  expiresAt           DateTime
+  consumedOperationId String?  @unique
+  createdAt           DateTime @default(now())
+
+  @@index([actorId, clientId, createdAt])
+  @@index([expiresAt])
+}
+
+model Operation {
+  id             String   @id @default(cuid())
+  actorId        String
+  clientId       String
+  idempotencyKey String
+  commandHash    String
+  previewId      String   @unique
+  outcome        String
+  result         Json
+  createdAt      DateTime @default(now())
+
+  @@unique([actorId, clientId, idempotencyKey])
+  @@index([createdAt])
+}
+
+model OperationAudit {
+  id                 String   @id @default(cuid())
+  operationId        String   @unique
+  actorId            String
+  clientId           String
+  action             String
+  resourceIds        Json
+  acknowledgementIds Json
+  createdAt          DateTime @default(now())
+
+  @@index([createdAt])
 }

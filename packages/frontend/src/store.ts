@@ -83,6 +83,49 @@ export const fetchSettings = createCachedThunk('settings', async () => {
     return settingsApi.get();
 });
 
+const CATALOG_VERSIONS_KEY = 'catalog-versions';
+
+// Katalognyckel (från backend CatalogVersion) → localStorage-nyckel för cachen
+const CATALOG_CACHE_KEYS: Record<string, string> = {
+    users: 'user',
+    cars: 'car',
+    destinations: 'destination',
+    settings: 'settings',
+};
+
+/**
+ * Jämför katalogversioner från GET /bookings med de lagrade. Vid skillnad
+ * markeras cachen som inaktuell och katalogen hämtas om (visas först från cache).
+ */
+export const syncCatalogVersions = createAsyncThunk(
+    'catalog/sync',
+    async (versions: Record<string, number> | undefined, { dispatch }) => {
+        if (!versions) return;
+
+        const prevRaw = localStorage.getItem(CATALOG_VERSIONS_KEY);
+        const prev: Record<string, number> | null = prevRaw ? JSON.parse(prevRaw) : null;
+        localStorage.setItem(CATALOG_VERSIONS_KEY, JSON.stringify(versions));
+
+        const refetch = [
+            { catalog: 'users', thunk: fetchUsers },
+            { catalog: 'cars', thunk: fetchCars },
+            { catalog: 'destinations', thunk: fetchDestinations },
+            { catalog: 'settings', thunk: fetchSettings },
+        ] as const;
+
+        for (const { catalog, thunk } of refetch) {
+            if (prev?.[catalog] === versions[catalog]) continue;
+            const cacheKey = CATALOG_CACHE_KEYS[catalog];
+            const raw = localStorage.getItem(cacheKey);
+            if (raw) {
+                // timestamp 0 → isStale i getCachedData
+                localStorage.setItem(cacheKey, JSON.stringify({ ...JSON.parse(raw), timestamp: 0 }));
+            }
+            dispatch(thunk());
+        }
+    }
+);
+
 // Modified auth state handling
 export const fetchAuthState = createAsyncThunk(
     'auth/fetchAuthState',

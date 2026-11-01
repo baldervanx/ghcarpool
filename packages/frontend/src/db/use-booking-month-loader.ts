@@ -19,6 +19,7 @@ import {
   addMultipleBookings,
   markMonthsLoaded,
   setLoadingMonth,
+  syncCatalogVersions,
 } from '@/store';
 import { bookingsApi } from '@/api/bookings';
 import {
@@ -63,6 +64,7 @@ export function useBookingMonthLoader() {
           const start = format(startOfMonth(parseISO(monthKey + '-01')), 'yyyy-MM-dd');
           const end = format(endOfMonth(parseISO(monthKey + '-01')), 'yyyy-MM-dd');
           const res = await bookingsApi.list(start, end, cached.cachedAt);
+          dispatch(syncCatalogVersions(res.catalogVersions));
           if (res.bookings.length > 0) {
             dispatch(addMultipleBookings(res.bookings));
             // Uppdatera cache med merged data
@@ -82,6 +84,7 @@ export function useBookingMonthLoader() {
         const start = format(startOfMonth(parseISO(monthKey + '-01')), 'yyyy-MM-dd');
         const end = format(endOfMonth(parseISO(monthKey + '-01')), 'yyyy-MM-dd');
         const res = await bookingsApi.list(start, end);
+        dispatch(syncCatalogVersions(res.catalogVersions));
         dispatch(addMultipleBookings(res.bookings));
 
         // Spara i cache

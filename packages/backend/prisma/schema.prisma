@@ -86,6 +86,15 @@ model Settings {
   timezone   String?
 }
 
+// Versionsräknare för sällan ändrade kataloger (users, cars, destinations, settings).
+// Uppdateras av databastriggers (se migrationen), så alla skrivvägar täcks.
+// Klienter jämför med catalogVersions i GET /bookings för att veta när cachen är ogiltig.
+model CatalogVersion {
+  key       String   @id
+  version   Int      @default(0)
+  updatedAt DateTime @default(now()) @updatedAt
+}
+
 model DateCarBooking {
   id        String   @id @default(cuid())
   date      String   // ISO date "yyyy-MM-dd"

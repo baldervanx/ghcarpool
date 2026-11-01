@@ -29,6 +29,7 @@ import {
   removeBooking,
   setBookings,
   markMonthsLoaded,
+  syncCatalogVersions,
 } from '@/store';
 import type { AppStore, DateCarBooking } from '@/store';
 import { bookingsApi } from '@/api/bookings';
@@ -106,6 +107,7 @@ export function useListenToBookings() {
 
     fetchPromise
       .then((res) => {
+        dispatch(syncCatalogVersions(res.catalogVersions));
         if (oldestCachedAt) {
           // Delta: slå ihop med vad vi redan har
           dispatch(addMultipleBookings(res.bookings));

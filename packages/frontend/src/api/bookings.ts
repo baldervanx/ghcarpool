@@ -6,6 +6,7 @@ export interface BookingsResponse {
   endDate: string;
   since: string | null;
   bookings: DateCarBooking[];
+  catalogVersions?: Record<string, number>;
 }
 
 export interface CreateBookingPayload {

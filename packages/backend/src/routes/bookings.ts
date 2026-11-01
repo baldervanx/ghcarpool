@@ -69,11 +69,15 @@ router.get('/', async (req: Request, res: Response) => {
     orderBy: { date: 'asc' },
   });
 
+  const catalogRows = await prisma.catalogVersion.findMany();
+  const catalogVersions = Object.fromEntries(catalogRows.map((r) => [r.key, r.version]));
+
   res.json({
     startDate,
     endDate,
     since: sinceRaw ?? null,
     bookings: dcbs.map(serializeDateCarBooking),
+    catalogVersions,
   });
 });
 

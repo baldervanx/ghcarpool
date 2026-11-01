@@ -6,9 +6,10 @@ import { domainIssue } from '../domain/contracts';
 import { DEFAULT_TIMEZONE } from '../domain/time';
 import { commandHash, isRecord, jsonValue } from './operation-codec';
 import { evaluateBooking, executeBooking } from './booking-service';
+import { evaluateBookingEdit, executeBookingEdit } from './booking-edit-service';
 import { evaluateTrip, executeTrip } from './trip-service';
 
-export type OperationKind = 'booking' | 'trip';
+export type OperationKind = 'booking' | 'booking_edit' | 'trip';
 
 const PREVIEW_TTL_MS = 10 * 60_000;
 const POLICY_VERSION = 'booking-trip-v1';
@@ -27,6 +28,7 @@ type Executor = (
 
 const handlers: Record<OperationKind, { evaluate: Evaluator; execute: Executor }> = {
   booking: { evaluate: evaluateBooking, execute: executeBooking },
+  booking_edit: { evaluate: evaluateBookingEdit, execute: executeBookingEdit },
   trip: { evaluate: evaluateTrip, execute: executeTrip },
 };
 
@@ -63,7 +65,7 @@ async function refreshActor(tx: Prisma.TransactionClient, actor: ActorContext, k
   if (lock) await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${actor.userId} FOR SHARE`;
   const user = await tx.user.findUnique({ where: { id: actor.userId } });
   if (!user?.active) return null;
-  const scope = kind === 'booking' ? 'carpool:bookings:write' : 'carpool:trips:write';
+  const scope = kind === 'trip' ? 'carpool:trips:write' : 'carpool:bookings:write';
   if (actor.transport === 'mcp' && !actor.permissions.includes(scope)) return null;
   return { ...actor, isAdmin: user.isAdmin };
 }
@@ -304,7 +306,7 @@ export async function commitPreview(
       outcome: outcome.status === 'committed' ? 'committed' : 'rejected',
       committedAt: outcome.status === 'committed' ? new Date().toISOString() : null,
       resourceIds,
-      appUrl: kind === 'booking' ? '/booking-overview' : '/register-trip',
+      appUrl: kind === 'trip' ? '/register-trip' : '/booking-overview',
     };
     const persisted = canonicalResult(outcome);
     await tx.operation.create({
@@ -377,7 +379,7 @@ export async function getOperationResult(
   }
   if (actor.transport === 'mcp') {
     const audit = await prisma.operationAudit.findFirst({ where: { operationId: operation.id }, select: { action: true } });
-    const requiredScope = audit?.action === 'booking'
+    const requiredScope = audit?.action === 'booking' || audit?.action === 'booking_edit'
       ? 'carpool:bookings:write'
       : audit?.action === 'trip'
         ? 'carpool:trips:write'

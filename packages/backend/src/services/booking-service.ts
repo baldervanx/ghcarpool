@@ -6,7 +6,7 @@ import { isCalendarDate } from '../lib/recurrence';
 import { allowsPastBookings } from '../lib/booking-policy';
 import { bookingInclude, publishBookingParent, touchBookingParents } from '../lib/booking-events';
 
-export const MAX_MULTI_DAY_SPAN = 31;
+export const MAX_MULTI_DAY_SPAN = 21;
 
 export interface BookingCommand {
   [key: string]: unknown;

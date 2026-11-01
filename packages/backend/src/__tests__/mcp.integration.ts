@@ -182,7 +182,7 @@ test('default hides preview/commit writes; granted scopes further restrict enabl
   ]);
   const enabled = fixture(readMcpConfig({ ...env, MCP_WRITES_ENABLED: 'true' }));
   const all = await post(enabled, await token(), list);
-  assert.equal(all.body.result.tools.length, 9);
+  assert.equal(all.body.result.tools.length, 11);
   for (const tool of all.body.result.tools) {
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.ok(tool.outputSchema);
@@ -250,6 +250,20 @@ test('booking preview forwards supported fields and rejects invalid input', asyn
     const before = calls.length;
     const invalid = await post(app, await token(), rpc('preview_booking', { ...args, ...removed }));
     assert.equal(invalid.body.result.isError, true, Object.keys(removed)[0]);
+    assert.equal(calls.length, before);
+  }
+});
+
+test('booking edit preview forwards supported fields and rejects invalid input', async () => {
+  const app = fixture(readMcpConfig({ ...env, MCP_WRITES_ENABLED: 'true' }));
+  const args = { action: 'change_car', bookingId: 'booking-one', carId: 'car-two' };
+  const response = await post(app, await token(), rpc('preview_booking_edit', args));
+  assert.equal(response.body.result.isError, false);
+  assert.deepEqual(calls.at(-1)!.args, args);
+  for (const invalid of [{ action: 'teleport', bookingId: 'booking-one' }, { ...args, unknownField: true }]) {
+    const before = calls.length;
+    const rejected = await post(app, await token(), rpc('preview_booking_edit', invalid));
+    assert.equal(rejected.body.result.isError, true);
     assert.equal(calls.length, before);
   }
 });

@@ -18,8 +18,10 @@ dates.
 | `get_booking_context` | Read user, date, timezone and booking policy. |
 | `find_available_cars` | Find cars available for a date and optional time interval. No ranking is returned. |
 | `get_my_bookings` | Read your bookings in a bounded date interval. |
-| `preview_booking` | Preview a single-day booking (`date`) or a multi-day booking (`startDate` and `endDate`, inclusive, at most 31 days); specify a car ID or query. For multi-day, `startTime` applies to the first day and `endTime` to the last; middle days are full days and distance is charged on the last day only. Missing details return `needs_input`. |
+| `preview_booking` | Preview a single-day booking (`date`) or a multi-day booking (`startDate` and `endDate`, inclusive, at most 21 days); specify a car ID or query. For multi-day, `startTime` applies to the first day and `endTime` to the last; middle days are full days and distance is charged on the last day only. Missing details return `needs_input`. |
 | `commit_booking` | Commit the exact preview using an idempotency key and required acknowledgements. |
+| `preview_booking_edit` | Preview changing the car of your booking (`action: change_car`, `bookingId`, and `carId` or `carQuery`), swapping cars with another of your bookings (`action: swap`, `otherBookingId`), or deleting a booking (`action: delete`). Only the booking creator or an admin may edit. Logged bookings and series/recurring bookings are blocked. |
+| `commit_booking_edit` | Commit the exact edit preview using an idempotency key and required acknowledgements. A swap is applied atomically. |
 | `get_trip_logging_context` | Read a car's odometer and eligible bookings. |
 | `preview_trip_log` | Preview logging with an odometer reading or final digits. |
 | `commit_trip_log` | Commit the exact trip preview. |

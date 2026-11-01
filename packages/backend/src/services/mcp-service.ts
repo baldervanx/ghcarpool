@@ -24,8 +24,8 @@ async function context(tx: Prisma.TransactionClient, actor: ActorContext) {
     locale: 'sv', supportedLocales: ['sv'],
     grantedPermissions: actor.permissions,
     units: { odometer: 'integer_km', distance: 'round_trip_km', time: 'minutes_from_local_midnight' },
-    supportedOperations: ['availability', 'single_day_booking', 'multi_day_booking', 'trip_logging', 'operation_recovery'],
-    unsupportedOperations: ['recurring_creation', 'swap', 'cancellation', 'administration'],
+    supportedOperations: ['availability', 'single_day_booking', 'multi_day_booking', 'booking_edit', 'trip_logging', 'operation_recovery'],
+    unsupportedOperations: ['recurring_creation', 'recurring_edit', 'administration'],
     policy: {
       previewIsReservation: false,
       consent: 'Required warning IDs must only be acknowledged after actual user approval, including by voice.',
@@ -161,6 +161,21 @@ async function resolveToolCar(tx: Prisma.TransactionClient, args: Record<string,
 const bookingCommandKeys = ['date', 'startDate', 'endDate', 'startTime', 'endTime', 'comment', 'userIds'] as const;
 const tripCommandKeys = ['odo', 'finalDigits', 'comment', 'userIds'] as const;
 
+async function prepareBookingEdit(actor: ActorContext, args: Record<string, unknown>) {
+  const prepared = await prisma.$transaction(async tx => {
+    const command: Record<string, unknown> = { action: args.action, bookingId: args.bookingId };
+    if (args.otherBookingId !== undefined) command.otherBookingId = args.otherBookingId;
+    if (args.action === 'change_car') {
+      const resolved = await resolveCar(tx, args.carId ?? args.carQuery);
+      if (!resolved.car) return { result: applicationResult('needs_input', { options: resolved.options }, resolved.issues) };
+      command.carId = resolved.car.id;
+    }
+    return { command };
+  }, { isolationLevel: 'RepeatableRead' });
+  if (prepared.result) return prepared.result;
+  return createPreview(actor, 'booking_edit', prepared.command!);
+}
+
 async function preparePreview(actor: ActorContext, kind: 'booking' | 'trip', args: Record<string, unknown>) {
   const prepared = await prisma.$transaction(async tx => {
     const resolved = await resolveToolCar(tx, args);
@@ -208,14 +223,15 @@ async function executeTool(
   const currentActor = { ...actor, isAdmin: user.isAdmin };
   if (name === 'preview_booking') return preparePreview(currentActor, 'booking', args);
   if (name === 'preview_trip_log') return preparePreview(currentActor, 'trip', args);
-  if (name === 'commit_booking' || name === 'commit_trip_log') {
+  if (name === 'preview_booking_edit') return prepareBookingEdit(currentActor, args);
+  if (name === 'commit_booking' || name === 'commit_trip_log' || name === 'commit_booking_edit') {
     if (typeof args.previewId !== 'string' || typeof args.idempotencyKey !== 'string'
       || !Array.isArray(args.acknowledgementIds)
       || !args.acknowledgementIds.every((id): id is string => typeof id === 'string')) {
       return missing('Ange förhandsgranskning, kvittensnyckel och godkända varningar.', 'previewId');
     }
-    return commitPreview(currentActor, name === 'commit_booking' ? 'booking' : 'trip',
-      args.previewId, args.idempotencyKey, args.acknowledgementIds);
+    const kind = name === 'commit_booking' ? 'booking' : name === 'commit_trip_log' ? 'trip' : 'booking_edit';
+    return commitPreview(currentActor, kind, args.previewId, args.idempotencyKey, args.acknowledgementIds);
   }
   if (!actor.permissions.includes('carpool:read')) return applicationResult('rejected', null, [
     domainIssue('INSUFFICIENT_SCOPE', 'Läsbehörighet saknas.', 'Begär carpool:read från tokenutfärdaren.'),
@@ -254,6 +270,7 @@ export async function executeApplicationTool(
     const result = canonicalResult(await executeTool(actor, name, args));
     console.info('[application tool]', {
       tool: ['get_booking_context', 'find_available_cars', 'get_my_bookings', 'preview_booking', 'commit_booking',
+        'preview_booking_edit', 'commit_booking_edit',
         'get_trip_logging_context', 'preview_trip_log', 'commit_trip_log', 'get_operation_result'].includes(name) ? name : 'unsupported',
       durationMs: Math.round(performance.now() - started), status: result.status,
       issueCodes: result.issues.map(issue => issue.code),

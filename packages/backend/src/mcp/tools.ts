@@ -77,7 +77,7 @@ export const toolDefinitions = {
       }, 'Date interval must be ordered and at most 366 days'),
   },
   preview_booking: {
-    description: 'Preview a booking without reserving a car or creating a destination. Provide either date (single day) or startDate and endDate (multi-day, inclusive, at most 31 days). For multi-day, startTime applies to startDate and endTime to endDate; the middle days are full days and distance is charged on the last day only. Times are integer local minutes, dates are YYYY-MM-DD, distance is TOTAL round-trip km. Explicit newDestination requires name and distance and is not created until commit. Participants default to you if omitted. Return clarification or explicit warnings requiring real user acknowledgement; never invent acknowledgements. A preview can expire or become stale.',
+    description: 'Preview a booking without reserving a car or creating a destination. Provide either date (single day) or startDate and endDate (multi-day, inclusive, at most 21 days). For multi-day, startTime applies to startDate and endTime to endDate; the middle days are full days and distance is charged on the last day only. Times are integer local minutes, dates are YYYY-MM-DD, distance is TOTAL round-trip km. Explicit newDestination requires name and distance and is not created until commit. Participants default to you if omitted. Return clarification or explicit warnings requiring real user acknowledgement; never invent acknowledgements. A preview can expire or become stale.',
     schema: z.strictObject({
       date: date.optional(), startDate: date.optional(), endDate: date.optional(),
       startTime: minute, endTime: minute, ...car, ...destination,
@@ -98,6 +98,21 @@ export const toolDefinitions = {
   },
   commit_booking: {
     description: 'Create exactly the immutable previewed booking after consent. Idempotent ONLY with the same durable idempotencyKey and payload; never use a new key after a timeout. Required acknowledgement IDs must reflect actual user confirmation. Recover using get_operation_result.',
+    schema: commit, scope: 'carpool:bookings:write', mutates: true,
+  },
+  preview_booking_edit: {
+    description: 'Preview changing the car of one of your bookings (action change_car with carId/carQuery), swapping the cars of two of your bookings (action swap with otherBookingId), or deleting one of your bookings (action delete). Only owners or admins may edit; logged and recurring-series bookings are blocked; the 21-day limit does not apply. Does not write. Missing information returns needs_input; real warnings need user confirmation.',
+    schema: z.strictObject({
+      action: z.enum(['change_car', 'swap', 'delete']),
+      bookingId: id,
+      carId: id.optional(),
+      carQuery: z.string().min(1).max(160).optional(),
+      otherBookingId: id.optional(),
+    }),
+    scope: 'carpool:bookings:write',
+  },
+  commit_booking_edit: {
+    description: 'Atomically apply the exact previewed booking edit (change car, swap, or delete) after consent. Idempotent ONLY with the same durable key and payload; never use a new key after a timeout. Required acknowledgement IDs must reflect actual user confirmation. Recover using get_operation_result.',
     schema: commit, scope: 'carpool:bookings:write', mutates: true,
   },
   get_trip_logging_context: {

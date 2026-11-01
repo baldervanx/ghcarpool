@@ -15,7 +15,7 @@ import {
   isWeekend,
   isSameDay,
   startOfDay,
-  differenceInMonths,
+  differenceInCalendarMonths,
   isSameMonth,
   subMonths, isToday
 } from 'date-fns';
@@ -94,7 +94,7 @@ const BookingOverview = () => {
   useEffect(() => {
     if (location.state && location.state.date) {
       const selectedDate = new Date(location.state.date);
-      const monthDiff = differenceInMonths(selectedDate, startOfMonth(new Date()));
+      const monthDiff = differenceInCalendarMonths(selectedDate, new Date());
       setPagination({pageIndex: MONTHS_BACK + monthDiff, pageSize: 1});
     }
   }, [location.state]);

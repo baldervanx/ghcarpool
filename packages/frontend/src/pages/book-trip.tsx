@@ -17,6 +17,22 @@ import {TimeSelector} from "@/components/time-selector";
 import {DestinationSelector} from "@/components/destination-selector";
 import {bookingsApi} from '@/api/bookings';
 import type { SaveBookingResponse } from '@/api/bookings';
+import {ApiError} from '@/api/client';
+
+// Användarvänligt felmeddelande med felkod, så att användaren kan rapportera vilket fel som uppstod.
+function describeLoadError(error: unknown): string {
+  const prefix = 'Kunde inte hämta hela bokningsserien.';
+  if (error instanceof ApiError) {
+    if (error.status === 401 || error.status === 403) {
+      return `${prefix} Du saknar behörighet eller är utloggad (fel ${error.status}). Logga in igen.`;
+    }
+    if (error.status >= 500) {
+      return `${prefix} Serverfel (fel ${error.status}). Försök igen, kontakta administratören om felet kvarstår.`;
+    }
+    return `${prefix} Oväntat svar från servern (fel ${error.status}).`;
+  }
+  return `${prefix} Kunde inte nå servern. Kontrollera anslutningen och försök igen.`;
+}
 
 
 const BookTrip = () => {
@@ -136,7 +152,7 @@ const BookTrip = () => {
           if (requestVersion !== recurrenceRequest.current) return;
           console.error('Recurrence load failed:', error);
           setRecurrenceTypeResolved(false);
-          setAlerts([{ type: 'error', message: 'Kunde inte hämta hela bokningsserien. Försök igen innan du sparar.' }]);
+          setAlerts([{ type: 'error', message: describeLoadError(error) }]);
           return;
         } finally {
           if (requestVersion === recurrenceRequest.current) setRecurrenceLoading(false);

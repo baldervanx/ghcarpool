@@ -22,10 +22,11 @@ function flag(env: NodeJS.ProcessEnv, name: string): boolean {
   return value === 'true';
 }
 
-function httpsUrl(value: string | undefined, name: string): string {
+function httpsUrl(value: string | undefined, name: string, allowLocalHttp = false): string {
   if (!value || value !== value.trim()) throw new Error(`${name} is required`);
   const url = new URL(value);
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+  const localHttp = allowLocalHttp && url.protocol === 'http:';
+  if ((url.protocol !== 'https:' && !localHttp) || url.username || url.password || url.search || url.hash) {
     throw new Error(`${name} must be an HTTPS URL without credentials, query or fragment`);
   }
   return value;
@@ -56,11 +57,13 @@ export function readMcpConfig(env: NodeJS.ProcessEnv = process.env): McpConfig {
     enabled, writesEnabled, resource: '', issuer: '', jwksUri: '', audience: '',
     algorithms: [], accessTokenMarker: 'typ:at+jwt', allowedHosts: [], allowedOrigins: [], ...limits,
   };
-  const resource = httpsUrl(env.MCP_RESOURCE, 'MCP_RESOURCE');
+  // Local-only escape hatch for testing with a plain-HTTP JWKS on localhost. Never enable in production.
+  const allowLocalHttp = flag(env, 'MCP_ALLOW_INSECURE_LOCALHOST');
+  const resource = httpsUrl(env.MCP_RESOURCE, 'MCP_RESOURCE', allowLocalHttp);
   const resourceUrl = new URL(resource);
   if (resourceUrl.pathname !== '/mcp') throw new Error('MCP_RESOURCE must have path /mcp');
-  const issuer = httpsUrl(env.MCP_ISSUER, 'MCP_ISSUER');
-  const jwksUri = httpsUrl(env.MCP_JWKS_URI, 'MCP_JWKS_URI');
+  const issuer = httpsUrl(env.MCP_ISSUER, 'MCP_ISSUER', allowLocalHttp);
+  const jwksUri = httpsUrl(env.MCP_JWKS_URI, 'MCP_JWKS_URI', allowLocalHttp);
   const audience = env.MCP_AUDIENCE;
   if (!audience || audience !== resource) throw new Error('MCP_AUDIENCE must equal MCP_RESOURCE');
   const algorithms = list(env.MCP_JWT_ALGORITHMS, 'MCP_JWT_ALGORITHMS');
@@ -80,7 +83,7 @@ export function readMcpConfig(env: NodeJS.ProcessEnv = process.env): McpConfig {
   if (!allowedHosts.includes(resourceUrl.host)) throw new Error('MCP_ALLOWED_HOSTS must include the resource host');
   const allowedOrigins = list(env.MCP_ALLOWED_ORIGINS, 'MCP_ALLOWED_ORIGINS');
   if (allowedOrigins.some(origin => {
-    const parsed = new URL(httpsUrl(origin, 'MCP_ALLOWED_ORIGINS'));
+    const parsed = new URL(httpsUrl(origin, 'MCP_ALLOWED_ORIGINS', allowLocalHttp));
     return parsed.origin !== origin;
   })) throw new Error('MCP_ALLOWED_ORIGINS must contain exact HTTPS origins');
   return { enabled, writesEnabled, resource, issuer, jwksUri, audience, algorithms,

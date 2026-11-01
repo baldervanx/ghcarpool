@@ -42,6 +42,17 @@ services:
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
       OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
       OIDC_SCOPES: ${OIDC_SCOPES:-openid email profile}
+      MCP_ENABLED: ${MCP_ENABLED:-false}
+      MCP_WRITES_ENABLED: ${MCP_WRITES_ENABLED:-false}
+      MCP_ALLOW_INSECURE_LOCALHOST: ${MCP_ALLOW_INSECURE_LOCALHOST:-false}
+      MCP_RESOURCE: ${MCP_RESOURCE:-}
+      MCP_ISSUER: ${MCP_ISSUER:-}
+      MCP_JWKS_URI: ${MCP_JWKS_URI:-}
+      MCP_AUDIENCE: ${MCP_AUDIENCE:-}
+      MCP_JWT_ALGORITHMS: ${MCP_JWT_ALGORITHMS:-}
+      MCP_ACCESS_TOKEN_MARKER: ${MCP_ACCESS_TOKEN_MARKER:-}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
       interval: 30s
@@ -50,6 +61,16 @@ services:
       retries: 3
     ports:
       - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-3001}:3001"
+    networks:
+      - internal
+
+  mcp-issuer:
+    image: python:3-alpine
+    restart: unless-stopped
+    # Local-only test issuer. Serves the PUBLIC JWKS from MCP_DEV_JWKS (.env); private key stays in .mcp-dev/.
+    environment:
+      MCP_DEV_JWKS: ${MCP_DEV_JWKS:-}
+    command: ["sh", "-c", "mkdir -p /srv && printf '%s' \"$$MCP_DEV_JWKS\" > /srv/jwks.json && exec python -m http.server 8080 --bind 0.0.0.0 --directory /srv"]
     networks:
       - internal
 

@@ -116,7 +116,7 @@ export const toolDefinitions = {
     schema: commit, scope: 'carpool:bookings:write', mutates: true,
   },
   get_trip_logging_context: {
-    description: 'Read authoritative latest odometer (km), eligible bookings, participant/comment requirements and warnings for a car. No recent-history cutoff. Supply a car ID/query or booking ID. No mutation.',
+    description: 'Read authoritative latest odometer (km), eligible bookings, participant/comment requirements and warnings for a car (including unlogged predecessor bookings, even when several bookings are eligible). No recent-history cutoff. Supply a car ID/query or booking ID. No mutation.',
     schema: z.strictObject({ ...car, bookingId: id.optional() }),
   },
   preview_trip_log: {

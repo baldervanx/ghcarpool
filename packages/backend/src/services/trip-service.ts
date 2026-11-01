@@ -65,9 +65,15 @@ export async function getTripLoggingContext(
     select: { id: true, name: true, shortName: true, commentMandatory: true },
     orderBy: { id: 'asc' },
   });
+  // Without a unique suggestion, check predecessors of the latest eligible booking so an unlogged earlier trip is still reported.
+  const reference = suggested ?? (bookingId ? undefined : bookings[bookings.length - 1]);
   const issues = await getTripBookingWarnings(tx, actor.userId, carId,
-    suggested ? { id: suggested.id, date: suggested.parent.date, startTime: suggested.startTime } : undefined,
+    reference ? { id: reference.id, date: reference.parent.date, startTime: reference.startTime } : undefined,
     now, timezone);
+  if (!bookingId && bookings.length === 0) {
+    issues.push(tripIssue('NO_ELIGIBLE_BOOKING', 'advisory',
+      'Ingen obloggad bokning som redan startat hittades för fordonet.', { carId }, 'bookingId'));
+  }
   if (!latestTrip) issues.push(tripIssue('ODOMETER_INITIALIZATION_REQUIRED', 'blocker',
     'Ingen tillförlitlig mätarställning finns. Administratören måste initiera körjournalen explicit.', {}, 'odo'));
   if (!car.active) issues.push(tripIssue('CAR_INACTIVE', 'blocker', 'Fordonet är inte aktivt.'));

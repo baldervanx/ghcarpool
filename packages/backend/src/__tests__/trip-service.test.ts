@@ -59,6 +59,41 @@ describe('getTripLoggingContext', () => {
     expect(context.eligibleBookings.map(booking => booking.id)).toEqual([startedBookingId]);
   });
 
+  it('warns about an unlogged predecessor when several bookings are eligible', async () => {
+    const otherId = 'TSVCOTHER';
+    const preCarId = 'TSVCPRE';
+    await prisma.user.create({ data: { id: otherId, email: 'trip-service-other@example.invalid' } });
+    await prisma.car.create({ data: { id: preCarId, name: 'Predecessor car', active: true } });
+    await prisma.trip.create({
+      data: { carId: preCarId, odo: 1000, distance: 1, cost: 1.5, byUserId: actor.userId,
+        timestamp: new Date('2020-01-01T10:00:00Z') },
+    });
+    const earlier = await prisma.dateCarBooking.create({ data: { carId: preCarId, date: addCalendarDays(today, -3) } });
+    await prisma.booking.create({
+      data: { parentId: earlier.id, startTime: 480, endTime: 540, distance: 10, byUserId: otherId,
+        users: { create: { userId: otherId } } },
+    });
+    const later = await prisma.dateCarBooking.create({ data: { carId: preCarId, date: addCalendarDays(today, -2) } });
+    const latestId = (await prisma.booking.create({
+      data: { parentId: later.id, startTime: 480, endTime: 540, distance: 10, byUserId: actor.userId,
+        users: { create: { userId: actor.userId } } },
+    })).id;
+    try {
+      const context = await prisma.$transaction(tx => getTripLoggingContext(tx, actor, preCarId));
+      expect(context.requiresBookingChoice).toBe(true);
+      expect(context.eligibleBookingsTotal).toBe(2);
+      expect(context.issues.map(issue => issue.code)).toContain('PREDECESSOR_NOT_LOGGED');
+      const explicit = await prisma.$transaction(tx => getTripLoggingContext(tx, actor, preCarId, latestId));
+      expect(explicit.suggestedBookingId).toBe(latestId);
+      expect(explicit.issues.map(issue => issue.code)).toContain('PREDECESSOR_NOT_LOGGED');
+    } finally {
+      await prisma.dateCarBooking.deleteMany({ where: { carId: preCarId } });
+      await prisma.trip.deleteMany({ where: { carId: preCarId } });
+      await prisma.car.deleteMany({ where: { id: preCarId } });
+      await prisma.user.deleteMany({ where: { id: otherId } });
+    }
+  });
+
   it('requires an explicit odometer initialization for a car without trips', async () => {
     const context = await prisma.$transaction(tx => getTripLoggingContext(tx, actor, freshCarId));
     expect(context.requiresInitialization).toBe(true);

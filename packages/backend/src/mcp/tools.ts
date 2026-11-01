@@ -120,7 +120,7 @@ export const toolDefinitions = {
     schema: z.strictObject({ ...car, bookingId: id.optional() }),
   },
   preview_trip_log: {
-    description: 'Preview trip logging without writing. Supply car/booking reference and exactly one full odo in km or finalDigits as a string preserving leading zeroes. Set unlinked:true only for an explicit choice to log without a booking; otherwise the service proposes a single eligible booking or asks when ambiguous. Distance/cost are derived by the service, never supplied by the agent. Missing information returns needs_input; real warnings need user confirmation.',
+    description: 'Preview trip logging without writing. Supply car/booking reference and exactly one full odo in km or finalDigits as a string preserving leading zeroes. Set unlinked:true only for an explicit choice to log without a booking; otherwise the service proposes a single eligible booking or asks when ambiguous. Unlogged predecessor bookings on the car produce warnings that need acknowledgement, even if the actor took part in them. Distance/cost are derived by the service, never supplied by the agent. Missing information returns needs_input; real warnings need user confirmation.',
     schema: z.strictObject({
       ...trip, odo: z.number().int().min(1).max(2147483647).optional(),
       finalDigits: z.string().regex(/^\d{1,9}$/).optional(),

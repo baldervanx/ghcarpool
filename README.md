@@ -386,6 +386,14 @@ identitetsleverantören separat när även den sessionen ska avslutas.
 
 Alla skyddade endpoints kräver en aktiv session (cookie).
 
+### Cache-invalidering (`CatalogVersion`)
+
+Sällan ändrade tabeller (bilar, destinationer, användare, inställningar) har en
+versionsrad i tabellen `"CatalogVersion"` (nyckel, version, `updatedAt`), uppdaterad av databastriggers vid
+ändring. `GET /api/v1/bookings` returnerar `catalogVersions` (nyckel → version) så att klienten vet
+när sin lokala cache är gammal och ska läsas om. Bokningar serialiseras med `destinationName`,
+så klienten kan visa rätt namn även om dess destinationscache inte hunnit uppdateras.
+
 | Metod | Sökväg | Auth | Beskrivning |
 |---|---|---|---|
 | GET | `/health` | — | Hälsokontroll |

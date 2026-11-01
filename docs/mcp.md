@@ -22,8 +22,8 @@ dates.
 | `commit_booking` | Commit the exact preview using an idempotency key and required acknowledgements. |
 | `preview_booking_edit` | Preview changing the car of your booking (`action: change_car`, `bookingId`, and `carId` or `carQuery`), swapping cars with another of your bookings (`action: swap`, `otherBookingId`), or deleting a booking (`action: delete`). Only the booking creator or an admin may edit. Logged bookings and series/recurring bookings are blocked. |
 | `commit_booking_edit` | Commit the exact edit preview using an idempotency key and required acknowledgements. A swap is applied atomically. |
-| `get_trip_logging_context` | Read a car's odometer and eligible bookings. |
-| `preview_trip_log` | Preview logging with an odometer reading or final digits. |
+| `get_trip_logging_context` | Read a car's odometer, eligible bookings and warnings. Warnings include an unlogged predecessor booking on the car, even when several bookings are eligible. |
+| `preview_trip_log` | Preview logging with an odometer reading or final digits. With exactly one eligible booking it is matched automatically; otherwise `needs_input` lists the choices. Unlogged predecessor bookings return a warning that must be acknowledged. |
 | `commit_trip_log` | Commit the exact trip preview. |
 | `get_operation_result` | Recover a receipt by operation ID or idempotency key. |
 

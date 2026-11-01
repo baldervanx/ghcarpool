@@ -26,4 +26,12 @@ describe('historical booking cells', () => {
     fireEvent.click(screen.getByText(/u1/));
     expect(onClick).not.toHaveBeenCalled();
   });
+
+  it('locks an ended booking on a car without odometer logging', () => {
+    const onClick = vi.fn();
+    render(<BookingCell bookings={[booking]} car="c1" date={new Date(2020, 0, 1)}
+      destinations={[]} onClick={onClick} readOnly unloggableCar accessibleCn={(value: string) => value} />);
+    fireEvent.click(screen.getByText(/u1/));
+    expect(onClick).not.toHaveBeenCalled();
+  });
 });

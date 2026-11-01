@@ -24,6 +24,7 @@ describe('booking log selection', () => {
       day('2026-10-10', [booking('trailer')], 'c2'),
     ], cars), now);
     expect(entries.map(entry => entry.id)).toEqual(['old', 'today']);
+    expect(entries.find(entry => entry.id === 'trailer')).toBeUndefined();
     expect(entries[0].parent_id).toBe('2026-10-01-c1');
   });
 

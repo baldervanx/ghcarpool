@@ -10,7 +10,7 @@ import {useDispatch, useSelector} from 'react-redux';
 import UserSelector from '@/components/UserSelector';
 import type {AppStore, DateCarBooking, Booking, Recurrence} from '@/store';
 import {setSelectedCar, setSelectedUsers, addDestination} from '@/store';
-import {addDays, differenceInCalendarDays, format} from 'date-fns';
+import {addDays, differenceInCalendarDays, format, parseISO} from 'date-fns';
 import {Info, OctagonAlert, TriangleAlert} from 'lucide-react';
 import ConfirmationDialog from '@/components/confirmation-dialog';
 import {TimeSelector} from "@/components/time-selector";
@@ -564,7 +564,7 @@ const BookTrip = () => {
   };
 
   function getBookingDate(bookingDate: string = undefined, plusDays: number = 0) {
-    let date = bookingDate ? new Date(bookingDate) : new Date();
+    let date = bookingDate ? parseISO(bookingDate) : new Date();
     date.setDate(date.getDate() + plusDays);
     return format(date, 'yyyy-MM-dd');
   }
@@ -728,6 +728,9 @@ const BookTrip = () => {
                   if (checked) {
                     setIsRecurring(false);
                     setRecurrenceTypeResolved(true);
+                    if (!recurringEndDate || recurringEndDate <= bookingDate) {
+                      setRecurringEndDate(getBookingDate(bookingDate, 1));
+                    }
                   }
                 }}
             />

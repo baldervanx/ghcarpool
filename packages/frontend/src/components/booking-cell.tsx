@@ -13,10 +13,18 @@ export interface BookingCellParam {
   destinations: Destination[],
   onClick: ({}: Booking | CarDate) => void,
   readOnly: boolean,
+  /** Bil utan odometer (t.ex. släp): bokningar låses när de avslutats, eftersom de aldrig kan loggas. */
+  unloggableCar?: boolean,
   accessibleCn: any //TODO: Type
 }
 
-const BookingCell = ({ bookings, car, date, destinations, onClick, readOnly, accessibleCn}: BookingCellParam) => {
+function hasEnded(date: Date, endTime: number, now: Date): boolean {
+  const end = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  end.setMinutes(endTime);
+  return end.getTime() <= now.getTime();
+}
+
+const BookingCell = ({ bookings, car, date, destinations, onClick, readOnly, unloggableCar = false, accessibleCn}: BookingCellParam) => {
   const [dragOffset, setDragOffset] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const startX = useRef(0);
@@ -110,11 +118,13 @@ const BookingCell = ({ bookings, car, date, destinations, onClick, readOnly, acc
         style={{ transform: `translateX(-${dragOffset}px)` }}
       >
         <div className="space-y-0.5">
-          {bookings.map((booking) => (
+          {bookings.map((booking) => {
+            const locked = booking.logged || (unloggableCar && hasEnded(date, booking.endTime, new Date()));
+            return (
             <div
               key={booking.id}
-              onClick={() => !booking.logged && onClick(booking)}
-              className={accessibleCn(`min-w-[14ch] bg-gray-100 dark:bg-gray-700 p-1 text-xs ${!booking.logged ? 'cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-600' : 'cursor-default opacity-70'} transition-colors flex justify-between items-center`)}
+              onClick={() => !locked && onClick(booking)}
+              className={accessibleCn(`min-w-[14ch] bg-gray-100 dark:bg-gray-700 p-1 text-xs ${!locked ? 'cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-600' : 'cursor-default opacity-70'} transition-colors flex justify-between items-center`)}
             >
               <div className="flex flex-col">
                 <span>
@@ -135,7 +145,8 @@ const BookingCell = ({ bookings, car, date, destinations, onClick, readOnly, acc
                 </div>
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>

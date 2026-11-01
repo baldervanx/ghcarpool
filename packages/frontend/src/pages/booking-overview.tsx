@@ -187,6 +187,7 @@ const BookingOverview = () => {
                 destinations={destinations}
                 onClick={handleBookingClick}
                 readOnly={!allowPastBookings && row.original < today}
+                unloggableCar={car.hasLog === false}
                 accessibleCn={accessibleCn}
             />
         );

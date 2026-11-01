@@ -42,11 +42,14 @@ import {
 
 const API_BASE = import.meta.env.VITE_API_URL ?? '/api/v1';
 
-/** Bokningsfönster vid start: de senaste 14 dagarna + innevarande månad och 3 framåt. */
+/**
+ * Bokningsfönster vid start: från början av månaden som innehåller "för 14 dagar sedan"
+ * (så att markerade månader är fullt hämtade) till slutet av innevarande månad + 3.
+ */
 function defaultDateRange() {
   const now = new Date();
   return {
-    startDate: format(addDays(now, -14), 'yyyy-MM-dd'),
+    startDate: format(startOfMonth(addDays(now, -14)), 'yyyy-MM-dd'),
     endDate: format(endOfMonth(addMonths(now, 3)), 'yyyy-MM-dd'),
   };
 }

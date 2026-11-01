@@ -94,6 +94,35 @@ describe('getTripLoggingContext', () => {
     }
   });
 
+  it('still warns about an unlogged predecessor the actor took part in', async () => {
+    const ownCarId = 'TSVCOWN';
+    await prisma.car.create({ data: { id: ownCarId, name: 'Own predecessor car', active: true } });
+    await prisma.trip.create({
+      data: { carId: ownCarId, odo: 2000, distance: 1, cost: 1.5, byUserId: actor.userId,
+        timestamp: new Date('2020-01-01T10:00:00Z') },
+    });
+    const earlier = await prisma.dateCarBooking.create({ data: { carId: ownCarId, date: addCalendarDays(today, -3) } });
+    const earlierId = (await prisma.booking.create({
+      data: { parentId: earlier.id, startTime: 480, endTime: 540, distance: 10, byUserId: actor.userId,
+        users: { create: { userId: actor.userId } } },
+    })).id;
+    const later = await prisma.dateCarBooking.create({ data: { carId: ownCarId, date: addCalendarDays(today, -2) } });
+    await prisma.booking.create({
+      data: { parentId: later.id, startTime: 480, endTime: 540, distance: 10, byUserId: actor.userId,
+        users: { create: { userId: actor.userId } } },
+    });
+    try {
+      const context = await prisma.$transaction(tx => getTripLoggingContext(tx, actor, ownCarId));
+      const warning = context.issues.find(issue => issue.code === 'PREDECESSOR_NOT_LOGGED');
+      expect(warning?.severity).toBe('advisory');
+      expect(warning?.parameters).toMatchObject({ bookingId: earlierId, participation: 'own' });
+    } finally {
+      await prisma.dateCarBooking.deleteMany({ where: { carId: ownCarId } });
+      await prisma.trip.deleteMany({ where: { carId: ownCarId } });
+      await prisma.car.deleteMany({ where: { id: ownCarId } });
+    }
+  });
+
   it('requires an explicit odometer initialization for a car without trips', async () => {
     const context = await prisma.$transaction(tx => getTripLoggingContext(tx, actor, freshCarId));
     expect(context.requiresInitialization).toBe(true);

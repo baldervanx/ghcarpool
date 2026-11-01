@@ -51,9 +51,12 @@ export async function getTripBookingWarnings(
       && (booking.parent.date < target.date || (booking.parent.date === target.date && booking.endTime <= target.startTime)))
       .sort((a, b) => b.parent.date.localeCompare(a.parent.date) || b.endTime - a.endTime
         || b.startTime - a.startTime || a.id.localeCompare(b.id))[0];
-    if (predecessor && !predecessor.logged && !predecessor.users.some(user => user.userId === actorId)) {
-      issues.push(tripIssue('PREDECESSOR_NOT_LOGGED', 'advisory',
-        'Föregående avslutade bokning har inte loggats. Kontrollera resornas ordning.', { bookingId: predecessor.id }));
+    if (predecessor && !predecessor.logged) {
+      const ownBooking = predecessor.users.some(user => user.userId === actorId);
+      issues.push(tripIssue('PREDECESSOR_NOT_LOGGED', 'advisory', ownBooking
+        ? 'Föregående avslutade bokning (din egen) har inte loggats. Logga den först så att mätarställningarna stämmer.'
+        : 'Föregående avslutade bokning har inte loggats. Logga den först så att mätarställningarna stämmer.',
+      { bookingId: predecessor.id, participation: ownBooking ? 'own' : 'other' }));
     }
   }
   const missed = ended.filter(booking => !booking.logged && booking.id !== target?.id

@@ -33,6 +33,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await prisma.expense.deleteMany({ where: { carId } });
+  await prisma.expense.deleteMany({ where: { byUserId: { in: [userId, adminId, otherId] } } });
   await prisma.car.delete({ where: { id: carId } });
   await prisma.user.deleteMany({ where: { id: { in: [userId, adminId, otherId] } } });
   await prisma.$disconnect();
@@ -46,13 +47,13 @@ describe('GET /api/v1/expenses', () => {
 });
 
 describe('POST /api/v1/expenses', () => {
-  it('returnerar 400 om carId saknas', async () => {
+  it('accepterar utgift utan carId (carId är valfritt i schemat)', async () => {
     const res = await userAgent
       .post('/api/v1/expenses')
       .field('amount', '100')
       .field('description', 'test');
-    expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/carId/);
+    expect(res.status).toBe(201);
+    expect(res.body.carId).toBeNull();
   });
 
   it('returnerar 400 om amount är 0', async () => {

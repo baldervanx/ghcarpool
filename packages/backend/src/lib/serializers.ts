@@ -75,7 +75,11 @@ export function serializeSettings(s: PrismaSettings) {
 
 // ---- Bookings ----
 
-type BookingWithUsers = PrismaBooking & { users: BookingUser[]; recurrence: Recurrence | null };
+type BookingWithUsers = PrismaBooking & {
+  users: BookingUser[];
+  recurrence: Recurrence | null;
+  destination?: { name: string } | null;
+};
 type DateCarBookingFull = PrismaDateCarBooking & {
   bookings: BookingWithUsers[];
   updatedAt: Date;
@@ -89,6 +93,7 @@ function serializeBookingEntry(b: BookingWithUsers, parentId: string) {
     endTime: b.endTime,
     distance: b.distance,
     destination: b.destinationId ?? '',
+    destinationName: b.destination?.name ?? undefined,
     comment: b.comment ?? undefined,
     recurrenceId: b.recurrenceId ?? undefined,
     ...(b.recurrenceId !== null ? { isMultiDay: b.recurrence!.isMultiDay } : {}),

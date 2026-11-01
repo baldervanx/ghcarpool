@@ -31,6 +31,7 @@ Previews do not reserve resources. They can expire or become stale; obtain a new
 preview when rejected. Acknowledgements must reflect actual user consent. Retry
 a lost commit response with the same idempotency key, or recover its receipt.
 New destinations require a name and total distance and are created only on commit.
+A booking may omit the destination and give only `distance`; it is stored with no destination (`null`), the same as in the web client.
 Operation responses use the configured timezone, or Europe/Stockholm when it is
 unset. A recovered receipt retains the timezone recorded at the original operation.
 

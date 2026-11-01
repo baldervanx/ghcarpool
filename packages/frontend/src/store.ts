@@ -424,6 +424,7 @@ export interface Booking {
     endTime: number; // Minutes from midnight
     distance: number;
     destination: string;
+    destinationName?: string; // Server-provided name, so a stale destination cache can't show raw ids
     logged?: string; // The id of the logged entry.
     byUser: IdObject;
     recurrenceId?: string; // For recurring entries

@@ -120,7 +120,7 @@ const BookingCell = ({ bookings, car, date, destinations, onClick, readOnly, acc
                 <span>
                 {`${booking.users.filter(u => u.id != 'NO').map(u => u.id).join(', ')} ${timesToString(booking)}` +
                   (booking.distance ? ` (${Math.round(booking.distance / 10)})` : ``) +
-                  `${booking.destination ? ' ' + (destinations.find(d => d.id === booking.destination)?.shortName ?? booking.destination) : ''}`
+                  `${booking.destination ? ' ' + (destinations.find(d => d.id === booking.destination)?.shortName ?? booking.destinationName ?? booking.destination) : ''}`
                 }
                 </span>
                 {booking.comment && (<span className="italic">{booking.comment}</span>)}

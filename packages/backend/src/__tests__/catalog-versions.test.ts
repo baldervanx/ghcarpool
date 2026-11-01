@@ -87,4 +87,21 @@ describe('GET /api/v1/bookings catalogVersions', () => {
       settings: await versionOf('settings'),
     });
   });
+
+  it('skickar med destinationName så klienten kan visa namnet utan katalog-cache', async () => {
+    const dcb = await prisma.dateCarBooking.create({
+      data: { date: '2099-01-01', carId, bookings: { create: {
+        startTime: 600, endTime: 700, distance: 10, destinationId, byUserId: userId,
+        users: { create: { userId } },
+      } } },
+    });
+    try {
+      const res = await userAgent.get('/api/v1/bookings').query({ startDate: '2099-01-01', endDate: '2099-01-02' });
+      const entry = res.body.bookings.find((b: { id: string }) => b.id === dcb.id);
+      expect(entry.bookings[0].destination).toBe(destinationId);
+      expect(entry.bookings[0].destinationName).toBe('Katalog-test 2');
+    } finally {
+      await prisma.dateCarBooking.delete({ where: { id: dcb.id } });
+    }
+  });
 });

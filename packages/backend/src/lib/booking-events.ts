@@ -2,7 +2,7 @@ import type { Prisma } from '../generated/prisma/client';
 import { serializeDateCarBooking } from './serializers';
 import { sendEvent } from './sse';
 
-export const bookingInclude = { bookings: { include: { users: true, recurrence: true } } } as const;
+export const bookingInclude = { bookings: { include: { users: true, recurrence: true, destination: true } } } as const;
 
 type BookingParent = Prisma.DateCarBookingGetPayload<{ include: typeof bookingInclude }>;
 

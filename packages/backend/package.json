@@ -13,11 +13,14 @@
     "db:seed": "tsx src/scripts/seed.ts",
     "db:reset": "tsx src/scripts/reset-db.ts",
     "db:reseed": "tsx src/scripts/reset-db.ts && tsx src/scripts/seed.ts",
-    "pretest": "pnpm generate && pnpm test:oidc",
+    "pretest": "pnpm generate && pnpm test:oidc && pnpm test:mcp && pnpm test:mcp:domain",
     "test": "jest --config jest.config.ts --runInBand",
-    "test:oidc": "tsx --test src/__tests__/oidc.integration.ts"
+    "test:oidc": "tsx --test src/__tests__/oidc.integration.ts",
+    "test:mcp": "tsx --test src/__tests__/mcp.integration.ts",
+    "test:mcp:domain": "tsx --test --test-force-exit src/__tests__/mcp-domain.protocol.integration.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
     "@prisma/adapter-pg": "^7.0.0",
     "@prisma/client": "^7.0.0",
     "@types/multer": "^2.1.0",
@@ -29,12 +32,14 @@
     "express": "^4.19.2",
     "express-async-errors": "^3.1.1",
     "express-session": "^1.18.0",
+    "jose": "6.2.12",
     "multer": "^2.2.0",
     "openid-client": "^6.8.8",
     "passport": "^0.7.0",
     "passport-google-oauth20": "^2.0.0",
     "passport-local": "^1.0.0",
-    "pg": "^8.13.3"
+    "pg": "^8.13.3",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@databases/pg-test": "^3.1.2",

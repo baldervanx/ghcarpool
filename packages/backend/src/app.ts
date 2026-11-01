@@ -12,12 +12,23 @@ import errorLogsRouter from './routes/error-logs';
 import expensesRouter from './routes/expenses';
 import carInfoRouter from './routes/car-info';
 import operationsRouter from './routes/operations';
+import { readMcpConfig } from './lib/mcp-config';
+import { executeApplicationTool } from './services/mcp-service';
 import { proxyConfiguration } from './middleware/proxy';
 import { frontendMiddleware } from './middleware/frontend';
 
 const app = express();
 const { trustProxy, corsOptions } = proxyConfiguration();
 app.set('trust proxy', trustProxy);
+
+const mcpConfig = readMcpConfig();
+if (mcpConfig.enabled) {
+  const { createMcpRouter }: typeof import('./mcp') = require('./mcp');
+  app.use(createMcpRouter({ config: mcpConfig, executeApplicationTool }));
+}
+app.use(['/mcp', '/.well-known/oauth-protected-resource/mcp'], (_req, res) => {
+  res.status(404).json({ error: 'MCP endpoint not available' });
+});
 
 app.use(express.json());
 if (corsOptions) app.use(cors(corsOptions));

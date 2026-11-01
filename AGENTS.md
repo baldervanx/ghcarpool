@@ -214,7 +214,7 @@ på ursprungligt datum. Loggade bokningar är alltid skrivskyddade.
 
 ### Lokal dev (utan Docker)
 ```bash
-# PostgreSQL måste köras lokalt på port 5432
+# PostgreSQL måste köras lokalt på port 5432, t.ex. via docker-compose.dev.yml (se Testning)
 cp .env.dev packages/backend/.env
 
 # Backend
@@ -312,11 +312,20 @@ Välj korrekt appservice/arbetskatalog när sådana skript används.
 ## Testning
 
 ### Backend (Jest + Supertest)
+Kräver PostgreSQL 17 från `docker-compose.dev.yml` (samma image som prod). Använd eget
+projektnamn så dev-stacken inte krockar med huvud-composen i samma katalog:
 ```bash
-cd packages/backend && pnpm test
+docker compose -p ghcarpool-dev -f docker-compose.dev.yml up -d db
+docker compose -p ghcarpool-dev -f docker-compose.dev.yml exec db createdb -U ghcarpool ghcarpool_test_main
+export TEST_DB=postgresql://ghcarpool:dev_secret@127.0.0.1:5432/ghcarpool_test_main
+cd packages/backend
+DATABASE_URL=$TEST_DB pnpm exec prisma migrate deploy   # en gång, och efter nya migrationer
+DATABASE_URL=$TEST_DB pnpm test
 ```
-- Tester i `src/__tests__/` — kräver lokal PostgreSQL (från `DATABASE_URL` i `.env`)
-- `setupFiles: ['dotenv/config']` laddar `.env` automatiskt
+- Testdatabasen måste vara lokal (`127.0.0.1`/`localhost`/`::1`) och ha `_test_` i namnet;
+  `src/__tests__/booking-test-database.ts` avbryter annars. Peka aldrig `DATABASE_URL` mot dev- eller prod-DB.
+- Tester i `src/__tests__/`; `setupFiles: ['dotenv/config']` laddar `.env` automatiskt, men
+  `DATABASE_URL` på kommandoraden har företräde.
 - `--forceExit` krävs pga. öppna DB-connections
 - OIDC-protokolltester körs via `pnpm test:oidc` och automatiskt i backendens pretest.
   Default använder fixtures; `OIDC_TEST_DATABASE_URL` kan välja en färsk isolerad DB

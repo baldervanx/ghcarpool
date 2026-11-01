@@ -53,6 +53,12 @@ function rejected(code: string, message: string, nextAction: string): DomainResu
   return applicationResult('rejected', null, [domainIssue(code, message, nextAction)]);
 }
 
+async function withConfiguredTimezone(tx: Prisma.TransactionClient, result: DomainResult): Promise<DomainResult> {
+  const settings = await tx.settings.findUnique({ where: { id: 'main' }, select: { timezone: true } });
+  result.timezone = settings?.timezone ?? DEFAULT_TIMEZONE;
+  return result;
+}
+
 async function refreshActor(tx: Prisma.TransactionClient, actor: ActorContext, kind: OperationKind, lock = false) {
   if (lock) await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${actor.userId} FOR SHARE`;
   const user = await tx.user.findUnique({ where: { id: actor.userId } });
@@ -146,15 +152,15 @@ export async function createPreview(
   command: Record<string, unknown>,
 ): Promise<DomainResult> {
   if (Buffer.byteLength(JSON.stringify(command), 'utf8') > 32_768) {
-    return rejected('COMMAND_TOO_LARGE', 'Förfrågan är för stor.', 'Minska antalet deltagare eller kommentaren.');
+    return withConfiguredTimezone(prisma, rejected('COMMAND_TOO_LARGE', 'Förfrågan är för stor.', 'Minska antalet deltagare eller kommentaren.'));
   }
   try {
     const result = await prisma.$transaction(async tx => {
       const currentActor = await refreshActor(tx, actor, kind);
-      if (!currentActor) return rejected('FORBIDDEN', 'Åtgärden är inte tillåten.', 'Kontrollera konto och behörigheter.');
+      if (!currentActor) return withConfiguredTimezone(tx, rejected('FORBIDDEN', 'Åtgärden är inte tillåten.', 'Kontrollera konto och behörigheter.'));
       const evaluation = await handlers[kind].evaluate(tx, currentActor, command);
       if (!await refreshActor(tx, actor, kind, true)) {
-        return rejected('FORBIDDEN', 'Åtgärden är inte tillåten.', 'Kontrollera konto och behörigheter.');
+        return withConfiguredTimezone(tx, rejected('FORBIDDEN', 'Åtgärden är inte tillåten.', 'Kontrollera konto och behörigheter.'));
       }
       const settings = await tx.settings.findUnique({ where: { id: 'main' }, select: { timezone: true } });
       const timezone = settings?.timezone ?? DEFAULT_TIMEZONE;
@@ -189,7 +195,7 @@ export async function createPreview(
     return canonicalResult(result);
   } catch (error) {
     const result = inputError(error);
-    if (result) return result;
+    if (result) return withConfiguredTimezone(prisma, result);
     throw error;
   }
 }
@@ -206,15 +212,15 @@ export async function commitPreview(
     || !Array.isArray(acknowledgements) || acknowledgements.length > 50
     || acknowledgements.some(value => typeof value !== 'string' || value.length > 200)
     || new Set(acknowledgements).size !== acknowledgements.length) {
-    return rejected('INVALID_COMMIT', 'Ogiltig förhandsgranskning, kvittensnyckel eller bekräftelse.',
-      'Använd en giltig förhandsgranskning och samma nyckel vid återförsök.');
+    return withConfiguredTimezone(prisma, rejected('INVALID_COMMIT', 'Ogiltig förhandsgranskning, kvittensnyckel eller bekräftelse.',
+      'Använd en giltig förhandsgranskning och samma nyckel vid återförsök.'));
   }
   const hash = commandHash({ kind, previewId, acknowledgements: [...acknowledgements].sort() });
   let notification: (() => void) | undefined;
   let replayed = false;
   const result = await prisma.$transaction(async tx => {
     let currentActor = await refreshActor(tx, actor, kind);
-    if (!currentActor) return rejected('FORBIDDEN', 'Åtgärden är inte tillåten.', 'Kontrollera konto och behörigheter.');
+    if (!currentActor) return withConfiguredTimezone(tx, rejected('FORBIDDEN', 'Åtgärden är inte tillåten.', 'Kontrollera konto och behörigheter.'));
 
     const keyLock = JSON.stringify(['operation', actor.userId, actor.clientId, idempotencyKey]);
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${keyLock}, 0))`;
@@ -225,15 +231,15 @@ export async function commitPreview(
       replayed = previous.commandHash === hash;
       return replayed
         ? decodeResult(previous.result)
-        : rejected('IDEMPOTENCY_CONFLICT', 'Nyckeln har redan använts för ett annat kommando.',
-          'Återanvänd bara nyckeln för exakt samma kommando.');
+        : withConfiguredTimezone(tx, rejected('IDEMPOTENCY_CONFLICT', 'Nyckeln har redan använts för ett annat kommando.',
+          'Återanvänd bara nyckeln för exakt samma kommando.'));
     }
 
     const previewLock = JSON.stringify(['preview', previewId]);
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${previewLock}, 0))`;
     const preview = await tx.commandPreview.findUnique({ where: { id: previewId } });
     if (!preview || preview.actorId !== actor.userId || preview.clientId !== actor.clientId || preview.kind !== kind) {
-      return rejected('PREVIEW_NOT_FOUND', 'Förhandsgranskningen hittades inte.', 'Skapa en ny förhandsgranskning.');
+      return withConfiguredTimezone(tx, rejected('PREVIEW_NOT_FOUND', 'Förhandsgranskningen hittades inte.', 'Skapa en ny förhandsgranskning.'));
     }
     if (preview.consumedOperationId) {
       const operation = await tx.operation.findUniqueOrThrow({ where: { id: preview.consumedOperationId } });
@@ -249,7 +255,7 @@ export async function commitPreview(
       await tx.$queryRaw`SELECT id FROM "Car" WHERE id = ${carId} FOR UPDATE`;
     }
     currentActor = await refreshActor(tx, actor, kind, true);
-    if (!currentActor) return rejected('FORBIDDEN', 'Åtgärden är inte tillåten.', 'Kontrollera konto och behörigheter.');
+    if (!currentActor) return withConfiguredTimezone(tx, rejected('FORBIDDEN', 'Åtgärden är inte tillåten.', 'Kontrollera konto och behörigheter.'));
     let evaluation: CommandEvaluation | undefined;
     let outcome: DomainResult | undefined;
     const settings = await tx.settings.findUnique({ where: { id: 'main' }, select: { timezone: true } });
@@ -292,6 +298,7 @@ export async function commitPreview(
       outcome = applicationResult('committed', execution.data, evaluation.issues, evaluation.assumptions, timezone);
     }
     if (!outcome) throw new Error('Missing operation outcome');
+    outcome.timezone = timezone;
     outcome.operation = {
       id: operationId,
       outcome: outcome.status === 'committed' ? 'committed' : 'rejected',
@@ -328,7 +335,7 @@ export async function commitPreview(
     const rejection = inputError(error);
     if (!rejection) throw error;
     notification = undefined;
-    return rejection;
+    return withConfiguredTimezone(prisma, rejection);
   });
   if (notification) {
     try {
@@ -352,11 +359,11 @@ export async function getOperationResult(
   query: { operationId?: string; idempotencyKey?: string },
 ): Promise<DomainResult> {
   if (Boolean(query.operationId) === Boolean(query.idempotencyKey)) {
-    return rejected('INVALID_OPERATION_REFERENCE', 'Ange antingen operationens ID eller kvittensnyckeln.',
-      'Använd referensen från den tidigare förfrågan.');
+    return withConfiguredTimezone(prisma, rejected('INVALID_OPERATION_REFERENCE', 'Ange antingen operationens ID eller kvittensnyckeln.',
+      'Använd referensen från den tidigare förfrågan.'));
   }
   const user = await prisma.user.findUnique({ where: { id: actor.userId }, select: { active: true } });
-  if (!user?.active) return rejected('FORBIDDEN', 'Kontot är inte aktivt.', 'Kontakta administratören.');
+  if (!user?.active) return withConfiguredTimezone(prisma, rejected('FORBIDDEN', 'Kontot är inte aktivt.', 'Kontakta administratören.'));
   const operation = await prisma.operation.findFirst({
     where: {
       actorId: actor.userId,
@@ -365,8 +372,8 @@ export async function getOperationResult(
     },
   });
   if (!operation) {
-    return rejected('OPERATION_NOT_FOUND', 'Ingen beständig kvittens hittades.',
-      'Återförsök med samma förhandsgranskning och samma kvittensnyckel; skapa inte en ny bokning.');
+    return withConfiguredTimezone(prisma, rejected('OPERATION_NOT_FOUND', 'Ingen beständig kvittens hittades.',
+      'Återförsök med samma förhandsgranskning och samma kvittensnyckel; skapa inte en ny bokning.'));
   }
   if (actor.transport === 'mcp') {
     const audit = await prisma.operationAudit.findFirst({ where: { operationId: operation.id }, select: { action: true } });
@@ -376,8 +383,8 @@ export async function getOperationResult(
         ? 'carpool:trips:write'
         : null;
     if (!requiredScope || !actor.permissions.includes(requiredScope)) {
-      return rejected('INSUFFICIENT_SCOPE', 'Behörighet för den ursprungliga åtgärden saknas.',
-        'Begär samma behörighet som användes för åtgärden.');
+      return withConfiguredTimezone(prisma, rejected('INSUFFICIENT_SCOPE', 'Behörighet för den ursprungliga åtgärden saknas.',
+        'Begär samma behörighet som användes för åtgärden.'));
     }
   }
   return decodeResult(operation.result);

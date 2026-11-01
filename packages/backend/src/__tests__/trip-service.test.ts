@@ -1,0 +1,125 @@
+import prisma from '../db/prisma';
+import { TripDomainError, type TripActorContext } from '../domain/trip';
+import { addCalendarDays, localClock } from '../domain/time';
+import { evaluateTripLog, getTripLoggingContext, requireTripActor } from '../services/trip-service';
+import { assertBookingTestDatabase } from './booking-test-database';
+
+const actor: TripActorContext = {
+  userId: 'TSVC', clientId: 'trip-service-test', transport: 'mcp', isAdmin: false,
+  permissions: ['carpool:read', 'carpool:trips:write'],
+};
+const carId = 'TSVCCAR';
+const freshCarId = 'TSVCNEW';
+const today = localClock().date;
+let startedBookingId: string;
+let futureBookingId: string;
+
+beforeAll(async () => {
+  await assertBookingTestDatabase();
+  await prisma.settings.upsert({
+    where: { id: 'main' },
+    create: { id: 'main', costPerKm: 1.5, timezone: 'Europe/Stockholm' },
+    update: { costPerKm: 1.5, timezone: 'Europe/Stockholm' },
+  });
+  await prisma.user.create({ data: { id: actor.userId, email: 'trip-service@example.invalid' } });
+  await prisma.car.create({ data: { id: carId, name: 'Trip car', active: true } });
+  await prisma.car.create({ data: { id: freshCarId, name: 'Trip car without log', active: true } });
+  await prisma.trip.create({
+    data: { carId, odo: 50000, distance: 1, cost: 1.5, byUserId: actor.userId,
+      timestamp: new Date('2020-01-01T10:00:00Z') },
+  });
+  const startedParent = await prisma.dateCarBooking.create({ data: { carId, date: addCalendarDays(today, -2) } });
+  startedBookingId = (await prisma.booking.create({
+    data: { parentId: startedParent.id, startTime: 480, endTime: 600, distance: 30, byUserId: actor.userId,
+      users: { create: { userId: actor.userId } } },
+  })).id;
+  const futureParent = await prisma.dateCarBooking.create({ data: { carId, date: addCalendarDays(today, 3) } });
+  futureBookingId = (await prisma.booking.create({
+    data: { parentId: futureParent.id, startTime: 480, endTime: 600, distance: 30, byUserId: actor.userId,
+      users: { create: { userId: actor.userId } } },
+  })).id;
+});
+
+afterAll(async () => {
+  await prisma.dateCarBooking.deleteMany({ where: { carId: { in: [carId, freshCarId] } } });
+  await prisma.trip.deleteMany({ where: { carId: { in: [carId, freshCarId] } } });
+  await prisma.car.deleteMany({ where: { id: { in: [carId, freshCarId] } } });
+  await prisma.user.deleteMany({ where: { id: actor.userId } });
+  await prisma.$disconnect();
+});
+
+describe('getTripLoggingContext', () => {
+  it('suggests the single started booking and reports the odometer baseline', async () => {
+    const context = await prisma.$transaction(tx => getTripLoggingContext(tx, actor, carId));
+    expect(context.timezone).toBe('Europe/Stockholm');
+    expect(context.suggestedBookingId).toBe(startedBookingId);
+    expect(context.requiresBookingChoice).toBe(false);
+    expect(context.requiresInitialization).toBe(false);
+    expect(context.latestTrip?.odo).toBe(50000);
+    expect(context.eligibleBookings.map(booking => booking.id)).toEqual([startedBookingId]);
+  });
+
+  it('requires an explicit odometer initialization for a car without trips', async () => {
+    const context = await prisma.$transaction(tx => getTripLoggingContext(tx, actor, freshCarId));
+    expect(context.requiresInitialization).toBe(true);
+    expect(context.issues.map(issue => issue.code)).toContain('ODOMETER_INITIALIZATION_REQUIRED');
+  });
+
+  it('rejects a missing or malformed car instead of guessing', async () => {
+    await expect(prisma.$transaction(tx => getTripLoggingContext(tx, actor, 'NO_SUCH_CAR')))
+      .rejects.toMatchObject({ code: 'CAR_NOT_FOUND' });
+    await expect(prisma.$transaction(tx => getTripLoggingContext(tx, actor, '')))
+      .rejects.toBeInstanceOf(TripDomainError);
+  });
+});
+
+describe('evaluateTripLog', () => {
+  it('computes odometer, distance and cost from final digits and the linked booking', async () => {
+    const evaluation = await prisma.$transaction(tx =>
+      evaluateTripLog(tx, actor, { carId, bookingId: startedBookingId, finalDigits: '30' }));
+    expect(evaluation.issues.filter(issue => issue.severity === 'blocker')).toEqual([]);
+    expect(evaluation.data.odo).toBe(50030);
+    expect(evaluation.data.distance).toBe(30);
+    expect(evaluation.data.cost).toBe(45);
+    expect(evaluation.data.userIds).toEqual([actor.userId]);
+    expect(evaluation.status).toBe('ready');
+  });
+
+  it('refuses to log a booking that has not started yet', async () => {
+    const evaluation = await prisma.$transaction(tx =>
+      evaluateTripLog(tx, actor, { carId, bookingId: futureBookingId, odo: 50040 }));
+    expect(evaluation.issues.map(issue => issue.code)).toContain('BOOKING_NOT_STARTED');
+    expect(evaluation.status).toBe('needs_input');
+  });
+
+  it('refuses an already logged booking and a booking from another car', async () => {
+    const trip = await prisma.trip.create({
+      data: { carId, odo: 50100, distance: 100, cost: 150, byUserId: actor.userId },
+    });
+    await prisma.booking.update({ where: { id: futureBookingId }, data: { logged: trip.id } });
+    await expect(prisma.$transaction(tx =>
+      evaluateTripLog(tx, actor, { carId, bookingId: futureBookingId, odo: 50200 })))
+      .rejects.toMatchObject({ code: 'ALREADY_LOGGED' });
+    await expect(prisma.$transaction(tx =>
+      evaluateTripLog(tx, actor, { carId: freshCarId, bookingId: startedBookingId, odo: 10 })))
+      .rejects.toMatchObject({ code: 'BOOKING_NOT_FOUND' });
+    await prisma.booking.update({ where: { id: futureBookingId }, data: { logged: null } });
+    await prisma.trip.delete({ where: { id: trip.id } });
+  });
+
+  it('rejects unknown command fields', async () => {
+    await expect(prisma.$transaction(tx =>
+      evaluateTripLog(tx, actor, { carId, odo: 50040, cost: 1 } as never)))
+      .rejects.toBeInstanceOf(TripDomainError);
+  });
+});
+
+describe('requireTripActor', () => {
+  it('requires the trip write scope for MCP actors', async () => {
+    await expect(prisma.$transaction(tx =>
+      requireTripActor(tx, { ...actor, permissions: ['carpool:read'] })))
+      .rejects.toMatchObject({ code: 'INSUFFICIENT_SCOPE' });
+    await expect(prisma.$transaction(tx => requireTripActor(tx, { ...actor, userId: 'NOBODY' })))
+      .rejects.toMatchObject({ code: 'ACTOR_NOT_FOUND' });
+  });
+});

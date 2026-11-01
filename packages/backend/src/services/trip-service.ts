@@ -20,6 +20,8 @@ import { distanceWarnings, getTripBookingWarnings, localClock, toDomainIssues } 
 
 const linkedInclude = { parent: true, users: true, recurrence: true } as const;
 
+const TRIP_CONTEXT_BOOKING_LIMIT = 100;
+
 function hasLoggingStarted(
   booking: Prisma.BookingGetPayload<{ include: typeof linkedInclude }>,
   clock: ReturnType<typeof localClock>,
@@ -28,6 +30,67 @@ function hasLoggingStarted(
     ? booking.recurrence.recurringEndDate
     : booking.parent.date;
   return date < clock.date || (date === clock.date && booking.startTime <= clock.minute);
+}
+
+export async function getTripLoggingContext(
+  tx: Prisma.TransactionClient, actor: TripActorContext, carId: string, bookingId?: string,
+) {
+  const now = new Date();
+  if (typeof carId !== 'string' || !carId || carId.length > 100) {
+    throw new TripDomainError('INVALID_CAR', 'Ange fordon.');
+  }
+  const car = await tx.car.findUnique({ where: { id: carId } });
+  if (!car) throw new TripDomainError('CAR_NOT_FOUND', 'Fordonet hittades inte.', 404);
+  const latestTrip = await tx.trip.findFirst({
+    where: { carId }, orderBy: [{ odo: 'desc' }, { id: 'asc' }], include: { users: true },
+  });
+  const settings = await tx.settings.findUnique({ where: { id: 'main' } });
+  const timezone = settings?.timezone ?? DEFAULT_TIMEZONE;
+  const clock = localClock(now, timezone);
+  const eligible = await tx.booking.findMany({
+    where: { parent: { carId, date: { lte: clock.date } }, logged: null },
+    include: linkedInclude,
+  });
+  const bookings = eligible.filter(booking => hasLoggingStarted(booking, clock))
+    .filter(booking => !booking.recurrence?.isMultiDay || booking.parent.date === booking.recurrence.recurringEndDate)
+    .sort((a, b) => a.parent.date.localeCompare(b.parent.date) || a.startTime - b.startTime || a.id.localeCompare(b.id));
+  const target = bookings.find(booking => booking.id === bookingId);
+  const suggested = bookingId ? target : bookings.length === 1 ? bookings[0] : undefined;
+  const defaultBookings = bookings.slice(0, TRIP_CONTEXT_BOOKING_LIMIT);
+  const listedBookings = target && !defaultBookings.some(booking => booking.id === target.id)
+    ? [...defaultBookings.slice(0, -1), target] : defaultBookings;
+  const participantIds = suggested ? suggested.users.map(user => user.userId) : [actor.userId];
+  const participants = await tx.user.findMany({
+    where: { id: { in: participantIds } },
+    select: { id: true, name: true, shortName: true, commentMandatory: true },
+    orderBy: { id: 'asc' },
+  });
+  const issues = await getTripBookingWarnings(tx, actor.userId, carId,
+    suggested ? { id: suggested.id, date: suggested.parent.date, startTime: suggested.startTime } : undefined,
+    now, timezone);
+  if (!latestTrip) issues.push(tripIssue('ODOMETER_INITIALIZATION_REQUIRED', 'blocker',
+    'Ingen tillförlitlig mätarställning finns. Administratören måste initiera körjournalen explicit.', {}, 'odo'));
+  if (!car.active) issues.push(tripIssue('CAR_INACTIVE', 'blocker', 'Fordonet är inte aktivt.'));
+  if (!car.hasLog) issues.push(tripIssue('CAR_HAS_NO_LOG', 'blocker', 'Fordonet saknar körjournal.'));
+  return {
+    evaluatedAt: now.toISOString(), timezone, localDate: clock.date,
+    car: { id: car.id, name: car.name, version: car.version },
+    latestTrip: latestTrip ? serializeTrip(latestTrip) : null,
+    baselineVersion: car.version,
+    suggestedBookingId: suggested?.id ?? null,
+    requiresBookingChoice: !bookingId && bookings.length > 1,
+    requiresInitialization: latestTrip === null,
+    participants,
+    commentRequired: participants.some(participant => participant.commentMandatory),
+    eligibleBookingsTotal: bookings.length,
+    eligibleBookingsCount: listedBookings.length,
+    eligibleBookingsHasMore: bookings.length > listedBookings.length,
+    eligibleBookings: listedBookings.map(booking => ({
+      id: booking.id, date: booking.parent.date, startTime: booking.startTime, endTime: booking.endTime,
+      distance: booking.distance, userIds: booking.users.map(user => user.userId).sort(),
+      comment: booking.comment, recurrence: booking.recurrence,
+    })), issues,
+  };
 }
 
 export async function requireTripActor(tx: Prisma.TransactionClient, actor: TripActorContext) {

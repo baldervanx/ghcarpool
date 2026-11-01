@@ -24,8 +24,8 @@ async function context(tx: Prisma.TransactionClient, actor: ActorContext) {
     locale: 'sv', supportedLocales: ['sv'],
     grantedPermissions: actor.permissions,
     units: { odometer: 'integer_km', distance: 'round_trip_km', time: 'minutes_from_local_midnight' },
-    supportedOperations: ['availability', 'single_day_booking', 'trip_logging', 'operation_recovery'],
-    unsupportedOperations: ['recurring_creation', 'multi_day_creation', 'swap', 'cancellation', 'administration'],
+    supportedOperations: ['availability', 'single_day_booking', 'multi_day_booking', 'trip_logging', 'operation_recovery'],
+    unsupportedOperations: ['recurring_creation', 'swap', 'cancellation', 'administration'],
     policy: {
       previewIsReservation: false,
       consent: 'Required warning IDs must only be acknowledged after actual user approval, including by voice.',
@@ -158,7 +158,7 @@ async function resolveToolCar(tx: Prisma.TransactionClient, args: Record<string,
   return resolveCar(tx, query);
 }
 
-const bookingCommandKeys = ['date', 'startTime', 'endTime', 'comment', 'userIds'] as const;
+const bookingCommandKeys = ['date', 'startDate', 'endDate', 'startTime', 'endTime', 'comment', 'userIds'] as const;
 const tripCommandKeys = ['odo', 'finalDigits', 'comment', 'userIds'] as const;
 
 async function preparePreview(actor: ActorContext, kind: 'booking' | 'trip', args: Record<string, unknown>) {

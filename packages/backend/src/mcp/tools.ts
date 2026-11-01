@@ -77,11 +77,23 @@ export const toolDefinitions = {
       }, 'Date interval must be ordered and at most 366 days'),
   },
   preview_booking: {
-    description: 'Preview a SINGLE-DAY booking without reserving a car or creating a destination. Times are integer local minutes, date is YYYY-MM-DD, distance is TOTAL round-trip km. Explicit newDestination requires name and distance and is not created until commit. Participants default to you if omitted. Return clarification or explicit warnings requiring real user acknowledgement; never invent acknowledgements. A preview can expire or become stale.',
+    description: 'Preview a booking without reserving a car or creating a destination. Provide either date (single day) or startDate and endDate (multi-day, inclusive, at most 31 days). For multi-day, startTime applies to startDate and endTime to endDate; the middle days are full days and distance is charged on the last day only. Times are integer local minutes, dates are YYYY-MM-DD, distance is TOTAL round-trip km. Explicit newDestination requires name and distance and is not created until commit. Participants default to you if omitted. Return clarification or explicit warnings requiring real user acknowledgement; never invent acknowledgements. A preview can expire or become stale.',
     schema: z.strictObject({
-      date, startTime: minute, endTime: minute, ...car, ...destination,
+      date: date.optional(), startDate: date.optional(), endDate: date.optional(),
+      startTime: minute, endTime: minute, ...car, ...destination,
       userIds: participants.optional(), comment: z.string().max(2000).optional(),
-    }).refine(value => value.startTime < value.endTime, 'Start must precede end'),
+    }).superRefine((value, ctx) => {
+      const multiDay = value.startDate !== undefined || value.endDate !== undefined;
+      if (multiDay) {
+        if (value.date !== undefined) ctx.addIssue({ code: 'custom', path: ['date'], message: 'Use either date or startDate and endDate' });
+        if (value.startDate === undefined || value.endDate === undefined) {
+          ctx.addIssue({ code: 'custom', path: ['endDate'], message: 'Multi-day bookings require startDate and endDate' });
+        }
+        return;
+      }
+      if (value.date === undefined) ctx.addIssue({ code: 'custom', path: ['date'], message: 'Provide date or startDate and endDate' });
+      if (value.startTime >= value.endTime) ctx.addIssue({ code: 'custom', path: ['endTime'], message: 'Start must precede end' });
+    }),
     scope: 'carpool:bookings:write',
   },
   commit_booking: {

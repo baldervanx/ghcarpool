@@ -18,7 +18,7 @@ dates.
 | `get_booking_context` | Read user, date, timezone and booking policy. |
 | `find_available_cars` | Find cars available for a date and optional time interval. No ranking is returned. |
 | `get_my_bookings` | Read your bookings in a bounded date interval. |
-| `preview_booking` | Preview a single-day booking; specify a car ID or query. Missing details return `needs_input`. |
+| `preview_booking` | Preview a single-day booking (`date`) or a multi-day booking (`startDate` and `endDate`, inclusive, at most 31 days); specify a car ID or query. For multi-day, `startTime` applies to the first day and `endTime` to the last; middle days are full days and distance is charged on the last day only. Missing details return `needs_input`. |
 | `commit_booking` | Commit the exact preview using an idempotency key and required acknowledgements. |
 | `get_trip_logging_context` | Read a car's odometer and eligible bookings. |
 | `preview_trip_log` | Preview logging with an odometer reading or final digits. |
@@ -68,3 +68,26 @@ Before a pilot, verify discovery, bearer challenges, authorization-code PKCE,
 resource-bound access tokens, scopes, ID-token rejection, proxy host/origin
 handling and lost-response recovery with the actual provider and client.
 Passing fixture tests does not certify external interoperability.
+
+## Connect an agent locally
+
+1. Start the stack with MCP enabled in `.env` (see `.env.example`), then `podman compose up -d --build`.
+2. Use the MCP endpoint `http://localhost:3001/mcp` (Streamable HTTP).
+3. Send `Authorization: Bearer <token>` on every request. The local dev token is in `.mcp-dev/token.txt` (git-ignored). Regenerate it if it has expired.
+4. Send `accept: application/json, text/event-stream` and `mcp-protocol-version: 2025-06-18`. Keep the `mcp-session-id` returned by `initialize`.
+
+Example MCP client config (adjust to your agent's format):
+
+```json
+{
+  "mcpServers": {
+    "ghcarpool": {
+      "type": "http",
+      "url": "http://localhost:3001/mcp",
+      "headers": { "Authorization": "Bearer <contents of .mcp-dev/token.txt>" }
+    }
+  }
+}
+```
+
+Start with `get_booking_context`, then `find_available_cars`, then `preview_booking`. Commit only after explicit user approval.

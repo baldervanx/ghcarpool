@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import type { Prisma } from '../generated/prisma/client';
 import type { ActorContext, CommandEvaluation, CommandExecution, DomainIssue } from '../domain/contracts';
 import { DEFAULT_TIMEZONE, localClock, localTimeInstants } from '../domain/time';
@@ -5,9 +6,13 @@ import { isCalendarDate } from '../lib/recurrence';
 import { allowsPastBookings } from '../lib/booking-policy';
 import { bookingInclude, publishBookingParent, touchBookingParents } from '../lib/booking-events';
 
+export const MAX_MULTI_DAY_SPAN = 31;
+
 export interface BookingCommand {
   [key: string]: unknown;
-  date: string;
+  date?: string;
+  startDate?: string;
+  endDate?: string;
   carId: string;
   startTime: number;
   endTime: number;
@@ -53,6 +58,8 @@ const text = (value: unknown, max = 200) => typeof value === 'string' && value.t
 const integer = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 2_147_483_647;
 const bookingKeys = new Set([
   'date',
+  'startDate',
+  'endDate',
   'carId',
   'startTime',
   'endTime',
@@ -84,12 +91,29 @@ export function validateBookingCommand(input: unknown, actorId: string): {
         : bookingIssue('UNKNOWN_FIELD', 'blocker', 'Fältet stöds inte för en enstaka bokning.', {}, key));
     }
   }
-  if (!isCalendarDate(value.date)) invalid('date', 'Ange ett giltigt kalenderdatum.');
+  const multiDay = value.startDate !== undefined || value.endDate !== undefined;
+  if (multiDay) {
+    if (value.date !== undefined) invalid('date', 'Ange antingen date eller startDate och endDate, inte båda.');
+    if (!isCalendarDate(value.startDate)) invalid('startDate', 'Ange ett giltigt startdatum.');
+    if (!isCalendarDate(value.endDate)) {
+      invalid('endDate', 'Ange ett giltigt slutdatum.');
+    } else if (isCalendarDate(value.startDate)) {
+      const span = (Date.parse(`${value.endDate}T00:00:00Z`) - Date.parse(`${value.startDate}T00:00:00Z`)) / 86400000 + 1;
+      if (span < 2) invalid('endDate', 'Slutdatum måste vara efter startdatum. Använd date för en enstaka dag.');
+      else if (span > MAX_MULTI_DAY_SPAN) invalid('endDate', `En flerdagarsbokning får omfatta högst ${MAX_MULTI_DAY_SPAN} dagar.`);
+    }
+  } else if (!isCalendarDate(value.date)) {
+    invalid('date', 'Ange ett giltigt kalenderdatum.');
+  }
   if (!text(value.carId, 100)) invalid('carId', 'Ange en giltig bil.');
-  if (!Number.isSafeInteger(value.startTime) || !Number.isSafeInteger(value.endTime)
-    || Number(value.startTime) < 0 || Number(value.startTime) >= Number(value.endTime)
-    || Number(value.endTime) > 1440) {
-    invalid('startTime', 'Tider måste vara hela minuter: 0 <= start < slut <= 1440.');
+  const timesAreValid = Number.isSafeInteger(value.startTime) && Number.isSafeInteger(value.endTime)
+    && Number(value.startTime) >= 0 && Number(value.endTime) <= 1440;
+  if (!timesAreValid || (multiDay
+    ? Number(value.startTime) >= 1440 || Number(value.endTime) <= 0
+    : Number(value.startTime) >= Number(value.endTime))) {
+    invalid('startTime', multiDay
+      ? 'Tider måste vara hela minuter: 0 <= starttid < 1440 och 0 < sluttid <= 1440.'
+      : 'Tider måste vara hela minuter: 0 <= start < slut <= 1440.');
   }
   if (value.distance !== undefined && !integer(value.distance)) invalid('distance', 'Distans måste vara ett positivt heltal eller noll.');
   if (value.comment !== undefined && (typeof value.comment !== 'string' || value.comment.length > 2000)) {
@@ -142,6 +166,41 @@ export async function lockBookingCars(tx: Prisma.TransactionClient, ids: string[
   }
 }
 
+export interface BookingSegment {
+  date: string;
+  startTime: number;
+  endTime: number;
+  distance: number;
+}
+
+function dateRange(startDate: string, endDate: string): string[] {
+  const dates: string[] = [];
+  const last = Date.parse(`${endDate}T00:00:00Z`);
+  for (let time = Date.parse(`${startDate}T00:00:00Z`); time <= last; time += 86_400_000) {
+    dates.push(new Date(time).toISOString().slice(0, 10));
+  }
+  return dates;
+}
+
+// Mirrors the web app's multi-day split: first day runs from startTime to midnight,
+// middle days cover the full day, last day runs from midnight to endTime. Distance is
+// carried only by the last day, and the destination is shared by all days.
+export function buildSegments(command: ResolvedBookingCommand): BookingSegment[] {
+  if (command.date !== undefined) {
+    return [{ date: command.date, startTime: command.startTime, endTime: command.endTime, distance: command.distance }];
+  }
+  const dates = dateRange(command.startDate!, command.endDate!);
+  return dates.map((date, index) => {
+    const isLast = index === dates.length - 1;
+    return {
+      date,
+      startTime: index === 0 ? command.startTime : 0,
+      endTime: isLast ? command.endTime : 1440,
+      distance: isLast ? command.distance : 0,
+    };
+  });
+}
+
 export async function evaluateBooking(
   tx: Prisma.TransactionClient,
   actor: ActorContext,
@@ -174,15 +233,21 @@ export async function evaluateBooking(
   ]);
   const timezone = settings?.timezone || DEFAULT_TIMEZONE;
   const today = localClock(new Date(), timezone).date;
-  for (const [field, minute] of [['startTime', command.startTime], ['endTime', command.endTime]] as const) {
-    const instants = localTimeInstants(command.date, minute, timezone);
-    if (instants.length !== 1) {
-      issues.push(bookingIssue('AMBIGUOUS_LOCAL_TIME', 'blocker',
-        'Tiden är ogiltig eller tvetydig vid byte av sommartid. Välj en annan tid.', {}, field));
+  const segments = buildSegments(command);
+  const ambiguousFields = new Set<string>();
+  for (const segment of segments) {
+    for (const [field, minute] of [['startTime', segment.startTime], ['endTime', segment.endTime]] as const) {
+      if (localTimeInstants(segment.date, minute, timezone).length !== 1) ambiguousFields.add(field);
     }
   }
-  if (!allowsPastBookings() && command.date < today) {
-    issues.push(bookingIssue('PAST_DATE', 'blocker', 'Nya bokningar får inte ligga före dagens datum.', {}, 'date'));
+  for (const field of ambiguousFields) {
+    issues.push(bookingIssue('AMBIGUOUS_LOCAL_TIME', 'blocker',
+      'Tiden är ogiltig eller tvetydig vid byte av sommartid. Välj en annan tid.', {}, field));
+  }
+  const firstDate = command.date ?? command.startDate!;
+  if (!allowsPastBookings() && firstDate < today) {
+    issues.push(bookingIssue('PAST_DATE', 'blocker', 'Nya bokningar får inte ligga före dagens datum.',
+      {}, command.date !== undefined ? 'date' : 'startDate'));
   }
   if (!car.active) {
     issues.push(bookingIssue('CAR_INACTIVE', 'blocker', 'Bilen är inte aktiv.'));
@@ -253,8 +318,8 @@ export async function evaluateBooking(
     }
   }
 
-  const overlap = bookings.find(booking => booking.parent.date === command.date
-    && command.startTime < booking.endTime && command.endTime > booking.startTime);
+  const overlap = segments.flatMap(segment => bookings.filter(booking => booking.parent.date === segment.date
+    && segment.startTime < booking.endTime && segment.endTime > booking.startTime))[0];
   if (overlap) {
     issues.push(bookingIssue('BOOKING_OVERLAP', 'blocker', 'Tiden krockar med en befintlig bokning.', { bookingId: overlap.id }));
   }
@@ -294,6 +359,7 @@ export async function evaluateBooking(
     carIds: [command.carId],
     data: {
       ...command,
+      ...(command.date === undefined ? { days: segments } : {}),
       carName: car.name,
       destination: resolvedDestination ?? (command.newDestination
         ? { id: null, name: command.newDestination.name, distance: command.newDestination.distance, temporary: true }
@@ -315,6 +381,7 @@ export async function executeBooking(
 ): Promise<CommandExecution> {
   const validation = validateBookingCommand(input, actor.userId);
   if (!validation.command) throw Object.assign(new Error('Ogiltigt bokningskommando'), { httpStatus: 400 });
+  const segments = buildSegments(validation.command);
   const command = validation.command;
   let destinationId = command.destinationId;
   if (command.newDestination) {
@@ -328,57 +395,100 @@ export async function executeBooking(
     });
     destinationId = destination.id;
   }
-  const parent = await tx.dateCarBooking.upsert({
-    where: { date_carId: { date: command.date, carId: command.carId } },
-    create: { date: command.date, carId: command.carId },
-    update: {},
-  });
-  const booking = await tx.booking.create({
-    data: {
-      parentId: parent.id,
-      startTime: command.startTime,
-      endTime: command.endTime,
-      distance: command.distance,
-      destinationId,
-      comment: command.comment?.trim() || null,
-      byUserId: actor.userId,
-      users: { create: command.userIds.map(userId => ({ userId })) },
-    },
-  });
+  const recurrenceId = command.date === undefined ? randomUUID() : null;
+  if (recurrenceId) {
+    await tx.recurrence.create({
+      data: {
+        id: recurrenceId,
+        isMultiDay: true,
+        recurringStartDate: command.startDate!,
+        recurringEndDate: command.endDate!,
+        recurringDays: [],
+      },
+    });
+  }
+  const created: { bookingId: string; parentId: string; segment: BookingSegment }[] = [];
+  for (const segment of segments) {
+    const parent = await tx.dateCarBooking.upsert({
+      where: { date_carId: { date: segment.date, carId: command.carId } },
+      create: { date: segment.date, carId: command.carId },
+      update: {},
+    });
+    const booking = await tx.booking.create({
+      data: {
+        parentId: parent.id,
+        recurrenceId,
+        startTime: segment.startTime,
+        endTime: segment.endTime,
+        distance: segment.distance,
+        destinationId,
+        comment: command.comment?.trim() || null,
+        byUserId: actor.userId,
+        users: { create: command.userIds.map(userId => ({ userId })) },
+      },
+    });
+    created.push({ bookingId: booking.id, parentId: parent.id, segment });
+  }
+  const parentIds = [...new Set(created.map(entry => entry.parentId))];
   await tx.car.update({ where: { id: command.carId }, data: { version: { increment: 1 } } });
-  await touchBookingParents(tx, [parent.id]);
-  const [updatedParent, car, settings, destination] = await Promise.all([
-    tx.dateCarBooking.findUniqueOrThrow({ where: { id: parent.id }, include: bookingInclude }),
+  await touchBookingParents(tx, parentIds);
+  const [updatedParents, car, settings, destination] = await Promise.all([
+    tx.dateCarBooking.findMany({ where: { id: { in: parentIds } }, include: bookingInclude }),
     tx.car.findUniqueOrThrow({ where: { id: command.carId } }),
     tx.settings.findUnique({ where: { id: 'main' } }),
     destinationId ? tx.destination.findUniqueOrThrow({ where: { id: destinationId } }) : Promise.resolve(null),
   ]);
+  const comment = command.comment?.trim() || null;
+  const common = {
+    carId: car.id,
+    carName: car.name,
+    timezone: settings?.timezone || DEFAULT_TIMEZONE,
+    destinationId: destination?.id ?? null,
+    destination: destination ? {
+      id: destination.id,
+      name: destination.name,
+      distance: destination.distance,
+      temporary: destination.temporary,
+    } : null,
+    userIds: command.userIds,
+    byUserId: actor.userId,
+    comment,
+    estimatedCost: settings ? Math.round(command.distance * settings.costPerKm * 100) / 100 : null,
+  };
+  const first = created[0];
+  const data = recurrenceId === null
+    ? {
+      ...common,
+      bookingId: first.bookingId,
+      parentId: first.parentId,
+      date: first.segment.date,
+      startTime: first.segment.startTime,
+      endTime: first.segment.endTime,
+      distance: first.segment.distance,
+    }
+    : {
+      ...common,
+      recurrenceId,
+      startDate: command.startDate,
+      endDate: command.endDate,
+      distance: command.distance,
+      bookings: created.map(entry => ({
+        bookingId: entry.bookingId,
+        parentId: entry.parentId,
+        date: entry.segment.date,
+        startTime: entry.segment.startTime,
+        endTime: entry.segment.endTime,
+        distance: entry.segment.distance,
+      })),
+    };
   return {
-    data: {
-      bookingId: booking.id,
-      parentId: parent.id,
-      carId: car.id,
-      carName: car.name,
-      date: parent.date,
-      timezone: settings?.timezone || DEFAULT_TIMEZONE,
-      startTime: booking.startTime,
-      endTime: booking.endTime,
-      distance: booking.distance,
-      destinationId: destination?.id ?? null,
-      destination: destination ? {
-        id: destination.id,
-        name: destination.name,
-        distance: destination.distance,
-        temporary: destination.temporary,
-      } : null,
-      userIds: command.userIds,
-      byUserId: booking.byUserId,
-      comment: booking.comment,
-      estimatedCost: settings ? Math.round(booking.distance * settings.costPerKm * 100) / 100 : null,
-    },
-    resourceIds: [booking.id, parent.id],
+    data,
+    resourceIds: [...new Set([
+      ...created.flatMap(entry => [entry.bookingId, entry.parentId]),
+      ...(recurrenceId ? [recurrenceId] : []),
+    ])],
     afterCommit: () => {
-      publishBookingParent(updatedParent, 'add', [actor.userId]);
+      for (const updatedParent of updatedParents) publishBookingParent(updatedParent, 'add', [actor.userId]);
     },
   };
 }

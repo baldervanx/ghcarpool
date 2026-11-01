@@ -194,7 +194,7 @@ Enklast via Docker:
 docker run -d \
   --name ghcarpool-pg \
   -e POSTGRES_USER=ghcarpool \
-  -e POSTGRES_PASSWORD=dev \
+  -e POSTGRES_PASSWORD=dev_secret \
   -e POSTGRES_DB=ghcarpool_dev \
   -p 5432:5432 \
   postgres:17-alpine

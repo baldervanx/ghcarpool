@@ -276,9 +276,9 @@ booking or trip operations. Include its removal design in the initial implementa
 
 - Keep backend workers, Firestore adapters, baseline comparison, outbox handling,
   receipts, conflict handling and bridge configuration in a dedicated module,
-  proposed as `packages/backend/src/sync/firebase-beta/`.
+  proposed as `packages/backend/src/fb-sync/`.
 - Keep synchronization-specific frontend status, warnings and fallback actions
-  together, proposed as `packages/frontend/src/features/firebase-beta-sync/`.
+  together, proposed as `packages/frontend/src/fb-sync/`.
   Expose them through a small integration surface rather than scattering
   Firebase-specific conditions across booking and trip pages.
 - Keep domain validation, car/series locks, serialization needed by the normal
@@ -295,7 +295,7 @@ booking or trip operations. Include its removal design in the initial implementa
   bridge-owned references so deleting bridge state cannot cascade into domain
   bookings, trips or users.
 - Where separation is impractical, mark the integration point with a concise
-  `TEMP(firebase-beta-sync):` comment stating what to remove and what must remain.
+  `TEMP(fb-sync):` comment stating what to remove and what must remain.
   Use comments for these removal boundaries, not for every line in the module.
 - Maintain a removal inventory alongside the implementation: actual module paths,
   mutation hooks, schema objects, API/SSE contracts, UI components, dependencies,

@@ -23,6 +23,7 @@ Test scenarios:
 9. A car is booked several times on the same day. Warn about another user's unlogged preceding booking only _after_ its booking time ended. Do not show this predecessor warning for an own booking; keep the separate own missed-booking reminder. (working!)
 10. Bug: När bokningstiden passerat så dyker en varning upp ovanför bokningen att "Bokning <datum> har inte loggats". Varningen bör dyka upp på själva bokningen som fortfarande syns på hemsidan.
 11. Förbättring av test-scenario 1: Låt varningen för "föregående bokning" dyka upp på bokningen, snarare än ovanför den. Detta gör det tydligare för användaren vilken bokning som varningen gäller. Då behöver heller inte bilens namn ingå i varingstexten.
+12. Possible bug: When changing someone elses booking, the ownership should not be changed. The booking should still be owned by the original user. (not tested yet)
 
 Ideas for future improvements:
 1. Two-way sync with firebase. Only for bookings, recurrences, date-car-bookings and trips.

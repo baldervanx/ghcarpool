@@ -127,6 +127,42 @@ Helpern kopierar den till en temporär fil i containern och tar bort kopian vid 
 Spara backup enligt infra-repositoryts rutiner före import. Helperns `reset` raderar
 data och är aldrig en del av normal release eller startup.
 
+### Experimentell Firebase-synkning
+
+En **experimentell bokningsimport** kan verifieras i isolerad miljö. Sätt
+`NODE_ENV=development`, `FIREBASE_SYNC=emulator`,
+`FIREBASE_SYNC_PROJECT_ID=demo-carpool` och
+`FIRESTORE_EMULATOR_HOST=127.0.0.1:8080`. Starta emulatorn separat med samma
+projekt-ID. Synkningen är avstängd som standard och avvisar produktionsmiljö,
+andra projekt-ID:n än `demo-...` och icke-lokala emulatoradresser.
+`DATABASE_URL` måste peka på en lokal
+PostgreSQL-databas med `_test_` i namnet. Använd en separat testdatabas, kör
+projektets Prisma-migrationer på den och skapa först motsvarande användare,
+bilar och eventuella destinationer med samma ID som i emulatorn. Kör bara en
+backendinstans mot testdatabasen; ett databaslås förhindrar en andra lyssnare.
+
+Importen läser hela samlingen `date-car-bookings` vid start och vid ändring,
+uppdaterar bokningar och deltagare i en transaktion och tar bort tidigare
+importerade dokument som saknas i Firebase. Rader som inte tillhör importen
+övertas eller raderas inte. Saknade referenser och motstridiga ID:n ger loggade
+fel och omförsök, inte partiell import. Skrivningar till bokningar, resor och
+administration spärras i detta läge.
+
+Detta är ännu **inte en fullständig beta-synkning**: resor och seriemetadata
+importeras inte, och bokningar med sådana referenser kräver att motsvarande
+poster redan finns i testdatabasen. Lyssnaren är begränsad till emulatorn; den
+är inte avsedd för produktionsdata.
+
+För det automatiska integrationstestet, starta en separat Firestore-emulator
+för `demo-carpool` på `127.0.0.1:18573` och använd en migrerad, tom testdatabas
+vars namn börjar med `ghcarpool_fbsync_test_`. Kör från `packages/backend` med
+den testdatabasens `DATABASE_URL`:
+
+```bash
+FIRESTORE_EMULATOR_HOST=127.0.0.1:18573 FIREBASE_SYNC_EMULATOR_INTEGRATION=true \
+  pnpm exec jest --config jest.config.ts --runInBand src/__tests__/firebase-emulator.integration.test.ts
+```
+
 ### HTTPS bakom extern reverse proxy
 
 Exakt appkonfiguration för en proxy på samma värddator:

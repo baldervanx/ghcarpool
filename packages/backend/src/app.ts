@@ -16,8 +16,11 @@ import { readMcpConfig } from './lib/mcp-config';
 import { executeApplicationTool } from './services/mcp-service';
 import { proxyConfiguration } from './middleware/proxy';
 import { frontendMiddleware } from './middleware/frontend';
+import { readSyncConfig } from './fb-sync/config';
+import { guardFirebaseReadOnly } from './fb-sync/read-only';
 
 const app = express();
+const firebaseReadOnly = readSyncConfig() !== null;
 const { trustProxy, corsOptions } = proxyConfiguration();
 app.set('trust proxy', trustProxy);
 
@@ -37,6 +40,10 @@ if (corsOptions) app.use(cors(corsOptions));
 app.use(buildSessionMiddleware());
 app.use(passport.initialize());
 app.use(passport.session());
+
+if (firebaseReadOnly) {
+  app.use('/api/v1', guardFirebaseReadOnly);
+}
 
 // Health (no auth)
 app.get('/health', (_req, res) => {

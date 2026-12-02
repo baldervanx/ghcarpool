@@ -8,6 +8,7 @@ import { commandHash, isRecord, jsonValue } from './operation-codec';
 import { evaluateBooking, executeBooking } from './booking-service';
 import { evaluateBookingEdit, executeBookingEdit } from './booking-edit-service';
 import { evaluateTrip, executeTrip } from './trip-service';
+import { readSyncConfig } from '../fb-sync/config';
 
 export type OperationKind = 'booking' | 'booking_edit' | 'trip';
 
@@ -209,6 +210,10 @@ export async function commitPreview(
   idempotencyKey: string,
   acknowledgements: string[],
 ): Promise<DomainResult> {
+  if (readSyncConfig()) {
+    return rejected('FIREBASE_READ_ONLY', 'Skrivningar är avstängda under Firebase-import.',
+      'Använd den gamla appen för ändringar.');
+  }
   if (!/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)
     || typeof previewId !== 'string' || !previewId || previewId.length > 128
     || !Array.isArray(acknowledgements) || acknowledgements.length > 50

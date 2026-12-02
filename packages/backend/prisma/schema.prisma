@@ -109,6 +109,15 @@ model DateCarBooking {
   @@index([updatedAt])
 }
 
+// Temporary bookkeeping for the isolated Firebase import.
+model FirebaseSyncBookingDocument {
+  projectId String
+  id       String
+  parentId String @unique
+
+  @@id([projectId, id])
+}
+
 model Recurrence {
   id                 String   @id
   isMultiDay         Boolean? // null = legacy series whose kind could not be established

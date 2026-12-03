@@ -8,7 +8,7 @@
 npm run dev
 
 # Use production Firebase data instead
-$env:USE_FIREBASE_EMULATOR="false"
+$env:VITE_USE_FIREBASE_EMULATOR="false"
 npm run dev
 
 # Start Firebase emulator with data persistence
@@ -244,7 +244,7 @@ UI text is in Swedish:
 - UI: 4000
 
 **Environment Variable**:
-- `USE_FIREBASE_EMULATOR` - Set to "false" to use production data
+- `VITE_USE_FIREBASE_EMULATOR` - Set to "false" to use production data
 
 ## Common Pitfalls
 

@@ -20,6 +20,7 @@ import { sv } from 'date-fns/locale';
 import type { AppStore } from '@/store';
 import { isOnline } from '@/lib/utils';
 import ConfirmationDialog from "@/components/confirmation-dialog";
+import { deleteLatestTrip } from '@/db/delete-trip';
 
 const MAX_DIST = 9999;
 const LONG_DIST: number = 500;
@@ -245,6 +246,32 @@ export function RegisterTrip() {
         }
       });
     });
+  };
+
+  const handleDelete = async () => {
+    if (!selectedCar || !lastTrip || !canEdit || isProcessing) return;
+    if (!isOnline()) {
+      setErrorMessage('Du är offline. Aktivera nätverk för att radera en loggning.');
+      return;
+    }
+    if (!await showConfirmDialog(
+      'Radera senaste loggningen?',
+      'Loggningen raderas och eventuella kopplade bokningar blir ologgade. Åtgärden kan inte ångras. Kontrollera att ingen annan loggar en resa för bilen samtidigt.'
+    )) return;
+
+    setIsProcessing(true);
+    setErrorMessage(null);
+    try {
+      await deleteLatestTrip(selectedCar, lastTrip.id, user.user_id);
+      navigate('/trip-log');
+    } catch (error) {
+      console.error('Error deleting trip:', error);
+      setErrorMessage(error instanceof Error && error.message.startsWith('Resan')
+        ? error.message
+        : 'Kunde inte bekräfta att loggningen raderades. Kontrollera reseloggen och anslutningen.');
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   const handleSubmit = async () => {
@@ -514,6 +541,16 @@ export function RegisterTrip() {
         >
           {isProcessing && isOnline() ? 'Sparar ...' : (isEditMode ? 'Uppdatera resa' : 'Spara resa')}
         </Button>
+        {isEditMode && lastTrip && canEdit && (
+          <Button
+            className="w-full"
+            variant="destructive"
+            onClick={handleDelete}
+            disabled={isProcessing || tripsLoading}
+          >
+            Radera loggning
+          </Button>
+        )}
       </Card>
   );
 }

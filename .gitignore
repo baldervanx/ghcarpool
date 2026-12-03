@@ -8,14 +8,18 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
+node_modules.pnpm-bak/
 dist
 dist-ssr
 *.local
+/packages/backend/src/generated/prisma/
+bundle-stats.json
 
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
 .idea
+*.iml
 .DS_Store
 *.suo
 *.ntvs*
@@ -27,8 +31,8 @@ dist-ssr
 .firebase/*
 .firebaserc
 .env
+serviceAccount.json
 firebase-export-*/
 /emulated_database/
-/bundle-stats.json
 /stats.html
 /testing

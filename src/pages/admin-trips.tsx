@@ -5,10 +5,11 @@ import {
   where,
   getDocs,
   doc,
-  writeBatch
+  runTransaction
 } from 'firebase/firestore';
 import { db } from '@/db/firebase';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -30,7 +31,19 @@ type AffectedBooking = {
   date: string;
   carName: string;
   bookedBy: string;
+  carId: string | undefined;
+  bookedById: string | undefined;
+  startTime: number;
+  endTime: number;
+  recurrenceId: string;
+  loggedId: string | undefined;
 };
+
+const bookingKey = (booking: AffectedBooking) =>
+  JSON.stringify([booking.bookingDocumentId, booking.bookingId]);
+
+const formatTime = (minutes: number) =>
+  `${Math.floor(minutes / 60).toString().padStart(2, '0')}:${(minutes % 60).toString().padStart(2, '0')}`;
 
 const getReferenceId = (reference: unknown): string | undefined => {
   if (typeof reference === 'string') return reference;
@@ -42,6 +55,7 @@ const getReferenceId = (reference: unknown): string | undefined => {
 
 const AdminTrips = () => {
   const [affectedBookings, setAffectedBookings] = useState<AffectedBooking[]>([]);
+  const [selectedBookings, setSelectedBookings] = useState<Set<string>>(new Set());
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isRepairing, setIsRepairing] = useState(false);
@@ -91,7 +105,13 @@ const AdminTrips = () => {
               bookingId: booking.id,
               date: data.date,
               carName,
-              bookedBy: userNames.get(userId) || userId || 'Okänd användare'
+              bookedBy: userNames.get(userId) || userId || 'Okänd användare',
+              carId,
+              bookedById: userId,
+              startTime: booking.startTime,
+              endTime: booking.endTime,
+              recurrenceId: booking.recurrenceId,
+              loggedId: getReferenceId(booking.logged)
             };
           });
       })
@@ -102,7 +122,9 @@ const AdminTrips = () => {
     setIsLoading(true);
     setErrorMessage(null);
     try {
-      setAffectedBookings(await findAffectedBookings());
+      const bookings = await findAffectedBookings();
+      setAffectedBookings(bookings);
+      setSelectedBookings(new Set(bookings.map(bookingKey)));
       setHasScanned(true);
     } catch (error) {
       console.error('Error scanning recurring bookings:', error);
@@ -117,59 +139,60 @@ const AdminTrips = () => {
     setErrorMessage(null);
     try {
       const today = format(new Date(), 'yyyy-MM-dd');
-      const [bookingSnapshot, recurrenceSnapshot] = await Promise.all([
-        getDocs(query(collection(db, 'date-car-bookings'), where('date', '>=', today))),
-        getDocs(collection(db, 'recurrence'))
-      ]);
-      const recurringIds = new Set(
-        recurrenceSnapshot.docs
-          .filter(recurrenceDoc => recurrenceDoc.data().isMultiDay === false)
-          .map(recurrenceDoc => recurrenceDoc.id)
-      );
+      const selected = affectedBookings.filter(booking => selectedBookings.has(bookingKey(booking)));
+      const documentIds = [...new Set(selected.map(booking => booking.bookingDocumentId))];
+      const recurrenceIds = [...new Set(selected.map(booking => booking.recurrenceId))];
+      if (selected.length === 0) throw new Error('No bookings selected');
 
-      const updates = bookingSnapshot.docs
-        .map(bookingDoc => {
-          const data = bookingDoc.data();
-          const updatedBookings = data.bookings.map(booking => {
-            const shouldClearLogged =
-              booking.recurrenceId &&
-              recurringIds.has(booking.recurrenceId) &&
-              booking.logged;
+      await runTransaction(db, async transaction => {
+        const bookingDocs = await Promise.all(documentIds.map(id =>
+          transaction.get(doc(db, 'date-car-bookings', id))
+        ));
+        const recurrenceDocs = await Promise.all(recurrenceIds.map(id =>
+          transaction.get(doc(db, 'recurrence', id))
+        ));
+        if (recurrenceDocs.some(snapshot => !snapshot.exists() || snapshot.data().isMultiDay !== false)) {
+          throw new Error('A recurrence has changed since the scan');
+        }
 
-            if (!shouldClearLogged) return booking;
-
+        for (const snapshot of bookingDocs) {
+          if (!snapshot.exists()) throw new Error('A booking document no longer exists');
+          const data = snapshot.data();
+          const selectedInDocument = selected.filter(booking => booking.bookingDocumentId === snapshot.id);
+          if (selectedInDocument.some(booking => {
+            const current = data.bookings.find(item => item.id === booking.bookingId);
+            return data.date !== booking.date || data.date < today || !current?.logged ||
+              getReferenceId(data.car) !== booking.carId ||
+              getReferenceId(current.byUser) !== booking.bookedById ||
+              current.recurrenceId !== booking.recurrenceId ||
+              !booking.loggedId || getReferenceId(current.logged) !== booking.loggedId ||
+              current.startTime !== booking.startTime || current.endTime !== booking.endTime;
+          })) {
+            throw new Error('A selected booking has changed since the scan');
+          }
+          const ids = new Set(selectedInDocument.map(booking => booking.bookingId));
+          const bookings = data.bookings.map(booking => {
+            if (!ids.has(booking.id)) return booking;
             const { logged, ...bookingWithoutLogged } = booking;
             return bookingWithoutLogged;
           });
+          transaction.update(snapshot.ref, { bookings });
+        }
+      });
 
-          return {
-            ref: doc(db, 'date-car-bookings', bookingDoc.id),
-            bookings: updatedBookings,
-            changed: updatedBookings.some((booking, index) => booking !== data.bookings[index])
-          };
-        })
-        .filter(update => update.changed);
-
-      for (let index = 0; index < updates.length; index += 500) {
-        const batch = writeBatch(db);
-        updates.slice(index, index + 500).forEach(update => {
-          batch.update(update.ref, { bookings: update.bookings });
-        });
-        await batch.commit();
-      }
-
-      setAffectedBookings([]);
-      setHasScanned(true);
+      setAffectedBookings(current => current.filter(booking => !selectedBookings.has(bookingKey(booking))));
+      setSelectedBookings(new Set());
       setIsDialogOpen(false);
     } catch (error) {
       console.error('Error repairing recurring bookings:', error);
-      setErrorMessage('Kunde inte reparera de återkommande bokningarna.');
+      setErrorMessage('Kunde inte reparera bokningarna. Inga ändringar genomfördes. Sök igen och kontrollera listan.');
     } finally {
       setIsRepairing(false);
     }
   };
 
   const affectedBookingCount = affectedBookings.length;
+  const selectedBookingCount = selectedBookings.size;
 
   return (
     <div className="p-6 space-y-4">
@@ -177,7 +200,7 @@ const AdminTrips = () => {
         <div>
           <h2 className="text-2xl font-bold">Reparera återkommande bokningar</h2>
           <p className="text-sm text-muted-foreground">
-            Tar bort felaktig loggning från framtida recurring-bokningar.
+            Tar bort felaktig loggning från valda recurring-bokningar från och med idag.
           </p>
         </div>
         <Button onClick={scanBookings} disabled={isLoading || isRepairing} variant="outline">
@@ -189,7 +212,7 @@ const AdminTrips = () => {
       <Alert variant="warning">
         <AlertTriangle size={16} />
         <AlertDescription>
-          Verktyget ändrar alla framtida bokningar som tillhör en recurrence med
+          Verktyget kan ändra markerade bokningar från och med idag som tillhör en recurrence med
           <code className="mx-1">isMultiDay=false</code> och har ett
           <code className="mx-1">logged</code>-fält. Multi-day-bokningar påverkas inte.
         </AlertDescription>
@@ -204,28 +227,47 @@ const AdminTrips = () => {
       {hasScanned && (
         <div className="border border-amber-700 bg-amber-50 text-amber-950 p-4 rounded space-y-3">
           {affectedBookingCount === 0
-            ? 'Inga felaktigt loggade framtida recurring-bokningar hittades.'
+            ? 'Inga loggade recurring-bokningar från och med idag hittades.'
             : <>
                 <p className="font-semibold">
                   {affectedBookingCount} bokning{affectedBookingCount === 1 ? '' : 'ar'} hittades.
+                  {' '}{selectedBookingCount} markerade. Avmarkera bokningar som är korrekt loggade.
                 </p>
                 <div className="overflow-x-auto rounded border border-amber-700 bg-white text-gray-950">
                   <table className="w-full text-sm">
                     <thead className="bg-amber-100 text-left text-amber-950">
                       <tr>
+                        <th className="px-3 py-2 font-semibold">Reparera</th>
                         <th className="px-3 py-2 font-semibold">Bil</th>
                         <th className="px-3 py-2 font-semibold">Datum</th>
+                        <th className="px-3 py-2 font-semibold">Tid</th>
                         <th className="px-3 py-2 font-semibold">Bokad av</th>
                       </tr>
                     </thead>
                     <tbody>
                       {affectedBookings.map(booking => (
                         <tr
-                          key={`${booking.bookingDocumentId}-${booking.bookingId}`}
+                          key={bookingKey(booking)}
                           className="border-t border-gray-200"
                         >
+                          <td className="px-3 py-2">
+                            <Checkbox
+                              aria-label={`Reparera ${booking.carName}, ${booking.date}, ${formatTime(booking.startTime)}–${formatTime(booking.endTime)}, ${booking.bookedBy}`}
+                              checked={selectedBookings.has(bookingKey(booking))}
+                              disabled={isLoading || isRepairing}
+                              onCheckedChange={checked => setSelectedBookings(current => {
+                                const next = new Set(current);
+                                if (checked === true) next.add(bookingKey(booking));
+                                else next.delete(bookingKey(booking));
+                                return next;
+                              })}
+                            />
+                          </td>
                           <td className="px-3 py-2">{booking.carName}</td>
                           <td className="px-3 py-2 whitespace-nowrap">{booking.date}</td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            {formatTime(booking.startTime)}–{formatTime(booking.endTime)}
+                          </td>
                           <td className="px-3 py-2">{booking.bookedBy}</td>
                         </tr>
                       ))}
@@ -241,8 +283,7 @@ const AdminTrips = () => {
           <AlertDialogTrigger asChild>
             <Button
               variant="destructive"
-              onClick={scanBookings}
-              disabled={isLoading || isRepairing}
+              disabled={isLoading || isRepairing || selectedBookingCount === 0}
             >
               <Wrench className="mr-2" /> Reparera hittade bokningar
             </Button>
@@ -251,7 +292,7 @@ const AdminTrips = () => {
             <AlertDialogHeader>
               <AlertDialogTitle>Reparera recurring-bokningar?</AlertDialogTitle>
               <AlertDialogDescription>
-                Detta tar bort logged från {affectedBookingCount} framtida recurring-bokningar.
+                Detta tar bort logged från {selectedBookingCount} markerade recurring-bokningar.
                 Åtgärden kan inte ångras.
               </AlertDialogDescription>
             </AlertDialogHeader>
@@ -259,7 +300,7 @@ const AdminTrips = () => {
               <AlertDialogCancel>Cancel</AlertDialogCancel>
               <AlertDialogAction
                 onClick={handleRepairBookings}
-                disabled={isRepairing || isLoading || affectedBookingCount === 0}
+                disabled={isRepairing || isLoading || selectedBookingCount === 0}
               >
                 {isRepairing ? 'Reparerar ...' : 'Reparera'}
               </AlertDialogAction>

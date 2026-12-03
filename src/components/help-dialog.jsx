@@ -52,9 +52,11 @@ const HelpDialog = () => {
             <TabsContent value="logging" className="flex-grow overflow-y-auto">
                 <div className="space-y-6 p-1">
                   <section className="space-y-2">
-                    <h3 className="text-lg font-semibold">Att fyllas</h3>
+                    <h3 className="text-lg font-semibold">Radera en loggning</h3>
                     <p>
-                      Det finns enstaka delar av loggning som kan behöva förklaras lite närmare.
+                      Välj bilen och markera ”Redigera din senaste resa”. Om den senaste loggningen
+                      är din egen kan du välja ”Radera loggning” och bekräfta. Kopplade bokningar
+                      blir ologgade. Kontrollera att ingen annan loggar en resa för bilen samtidigt.
                     </p>
                   </section>
                 </div>

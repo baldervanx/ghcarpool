@@ -36,7 +36,7 @@ Run the app locally:
 
 Run local app with production data:
 ```
-$env:USE_FIREBASE_EMULATOR="false"
+$env:VITE_USE_FIREBASE_EMULATOR="false"
 npm run dev
 ```
 

@@ -11,22 +11,31 @@ This is initially just an app for registering a trip log for a carpool in order 
 * Lucide (icons) https://lucide.dev/
 
 ## Setting up the project
+Use Node.js 22.22.2 or later within version 22, or Node.js 24.15.0 or later within version 24.
+With nvm, run `nvm install` and `nvm use` to select the project's Node version.
+The npm install-script approvals in `package.json` are pinned to reviewed package
+versions; review their scripts again when updating those dependencies.
+
+The npm overrides pin patched transitive versions of `@grpc/grpc-js` for
+Firestore and `tar` for Firebase CLI and node-gyp. These versions cross upstream
+dependency ranges; review and remove the overrides when upstream fixes are available.
+
 Install dependencies:
 `npm install`
-Install firebase tools:
-`npm install -g firebase-tools`
+Verify the locally installed Firebase CLI:
+`npx firebase --version`
 Login to firebase:
-`firebase login`
+`npx firebase login`
 Select project:
-`firebase use --add` (select project)
+`npx firebase use --add` (select project)
 
 ## Starting development environment
 
 Emulator for the database:
-`firebase emulators:start --import ./emulated_database --export-on-exit`
+`npx firebase emulators:start --import ./emulated_database --export-on-exit`
 
 Export data, if "export-on-exit" isn't used:
-`firebase emulators:export ./emulated_database`
+`npx firebase emulators:export ./emulated_database`
 
 Create test-data automatically:
 `npm run seed`
@@ -47,10 +56,10 @@ Build the app for deployment:
 `npm run build`
 
 Deploy to preview channel:
-`firebase hosting:channel:deploy <preview_name>`
+`npx firebase hosting:channel:deploy <preview_name>`
 
 Deploy to production:
-`firebase deploy`
+`npx firebase deploy`
 
 Check _relevant_ vulnerabilities:
 `npm audit --omit=dev `

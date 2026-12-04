@@ -1,6 +1,5 @@
-// Common test mocks & polyfills with firebase-mock backed storage
+// Common test mocks & polyfills
 import { vi } from 'vitest';
-import * as firebaseMock from 'firebase-mock';
 
 // Polyfills
 const htmlProto: any = HTMLElement.prototype;
@@ -10,9 +9,7 @@ if (!htmlProto.releasePointerCapture) htmlProto.releasePointerCapture = () => {}
 const elProto: any = Element.prototype;
 if (!elProto.scrollIntoView) elProto.scrollIntoView = () => {};
 
-// In-memory Firestore via firebase-mock
-const mockFirestore: any = new (firebaseMock as any).MockFirestore();
-mockFirestore.autoFlush();
+const mockFirestore = {};
 
 // Internal collection store
 const _collections: Map<string, Map<string, any>> = new Map();
@@ -63,4 +60,3 @@ vi.mock('firebase/firestore', () => {
   };
   return { collection, doc, serverTimestamp, getDoc, getDocFromCache, runTransaction };
 });
-

@@ -11,11 +11,7 @@ export default defineConfig({
         setupFiles: './src/test/setup.ts',
         // Handle path aliases that match your vite.config.ts
         alias: {
-            '@': resolve(__dirname, './src')
-        },
-        // Needed for Firebase SDK
-        deps: {
-            inline: ['@firebase/rules-unit-testing']
+            '@': resolve(import.meta.dirname, './src')
         }
     }
 })

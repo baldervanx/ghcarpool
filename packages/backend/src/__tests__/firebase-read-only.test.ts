@@ -13,6 +13,7 @@ it.each([
   ['delete', '/api/v1/admin/trips/t'],
   ['post', '/api/v1/admin/users'],
   ['post', '/api/v1/operations/booking/commit'],
+  ['post', '/api/v1/operations/booking_edit/commit'],
   ['post', '/api/v1/operations/trip/commit'],
 ] as const)('blocks %s %s', async (method, url) => {
   expect((await request(app)[method](url)).status).toBe(503);

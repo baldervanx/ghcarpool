@@ -170,6 +170,10 @@ stoppa aktuella uppdateringar, och synkhälsa och återhämtning med produktions
 är ännu inte verifierade. Lyssnarna är
 begränsade till emulatorn och inte avsedda för produktionsdata.
 
+`FIREBASE_READ_ONLY=true` behåller serverns skrivspärr för bokningar, resor
+och administration även när `FIREBASE_SYNC=off`. Det gör inte de befintliga
+uppgifterna aktuella: när lyssnaren stoppas kan läskopian bli inaktuell.
+
 För det automatiska integrationstestet, starta en separat Firestore-emulator
 för `demo-carpool` på `127.0.0.1:18573` och använd en migrerad, tom testdatabas
 vars namn börjar med `ghcarpool_fbsync_test_`. Kör från `packages/backend` med

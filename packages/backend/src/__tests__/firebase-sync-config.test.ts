@@ -1,4 +1,4 @@
-import { readSyncConfig } from '../fb-sync/config';
+import { isFirebaseReadOnly, readSyncConfig } from '../fb-sync/config';
 import { commitPreview } from '../services/operation-service';
 
 const valid = {
@@ -11,6 +11,14 @@ const valid = {
 
 it('leaves normal PostgreSQL operation untouched', () => {
   expect(readSyncConfig({})).toBeNull();
+  expect(isFirebaseReadOnly({})).toBe(false);
+});
+
+it('keeps synchronized data read-only even when the listener is stopped', () => {
+  expect(isFirebaseReadOnly({ FIREBASE_SYNC: 'off', FIREBASE_READ_ONLY: 'true' })).toBe(true);
+  expect(isFirebaseReadOnly(valid)).toBe(true);
+  expect(() => isFirebaseReadOnly({ FIREBASE_READ_ONLY: 'yes' })).toThrow();
+  expect(() => isFirebaseReadOnly({ FIREBASE_READ_ONLY: 'true', FIREBASE_SYNC: 'invalid' })).toThrow();
 });
 
 it('requires an explicitly configured local emulator and disposable database', () => {
@@ -26,8 +34,9 @@ it('requires an explicitly configured local emulator and disposable database', (
   ]) expect(() => readSyncConfig(env)).toThrow();
 });
 
-it('blocks operation commits from alternative transports in read-only mode', async () => {
-  jest.replaceProperty(process, 'env', { ...process.env, ...valid });
+it.each([valid, { FIREBASE_SYNC: 'off', FIREBASE_READ_ONLY: 'true' }])(
+  'blocks operation commits from alternative transports in read-only mode', async env => {
+  jest.replaceProperty(process, 'env', { ...process.env, ...env });
   try {
     const result = await commitPreview({
       userId: 'user', clientId: 'client', transport: 'mcp',

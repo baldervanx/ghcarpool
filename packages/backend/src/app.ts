@@ -16,11 +16,11 @@ import { readMcpConfig } from './lib/mcp-config';
 import { executeApplicationTool } from './services/mcp-service';
 import { proxyConfiguration } from './middleware/proxy';
 import { frontendMiddleware } from './middleware/frontend';
-import { readSyncConfig } from './fb-sync/config';
+import { isFirebaseReadOnly } from './fb-sync/config';
 import { guardFirebaseReadOnly } from './fb-sync/read-only';
 
 const app = express();
-const firebaseReadOnly = readSyncConfig() !== null;
+const firebaseReadOnly = isFirebaseReadOnly();
 const { trustProxy, corsOptions } = proxyConfiguration();
 app.set('trust proxy', trustProxy);
 

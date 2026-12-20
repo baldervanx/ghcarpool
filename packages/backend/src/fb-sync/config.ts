@@ -30,3 +30,12 @@ export function readSyncConfig(env: NodeJS.ProcessEnv = process.env) {
   }
   return { projectId, database };
 }
+
+export function isFirebaseReadOnly(env: NodeJS.ProcessEnv = process.env): boolean {
+  const flag = env.FIREBASE_READ_ONLY ?? 'false';
+  if (flag !== 'true' && flag !== 'false') {
+    throw new Error('FIREBASE_READ_ONLY must be true or false');
+  }
+  const syncConfig = readSyncConfig(env);
+  return flag === 'true' || syncConfig !== null;
+}

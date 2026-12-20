@@ -3,7 +3,7 @@ import prisma from '../db/prisma';
 import { bookingInclude, publishBookingParent } from '../lib/booking-events';
 import { isCalendarDate } from '../lib/recurrence';
 import { sendEvent } from '../lib/sse';
-import { syncCalendar } from './calendar';
+import { startOfLocalDate, syncCalendar, syncCutoff, type SyncScope } from './calendar';
 import type { Prisma } from '../generated/prisma/client';
 import { ImportError, reference, sourceDate, type SourceDocument } from './source';
 
@@ -66,9 +66,15 @@ export async function importBookingSnapshot(
   sourceRecurrenceIds?: ReadonlySet<string>,
   invalidRecurrenceIds?: ReadonlySet<string>,
   invalidTripIds?: ReadonlySet<string>,
+  sourceTripIds?: ReadonlySet<string>,
+  requireSourceConfirmation = false,
+  timezone?: string,
+  scope: SyncScope = 'initial',
 ): Promise<void> {
   const settings = await prisma.settings.findUnique({ where: { id: 'main' }, select: { timezone: true } });
-  const { today, cutoff } = syncCalendar(settings?.timezone);
+  const zone = timezone ?? settings?.timezone;
+  const { today, timezone: resolvedTimezone } = syncCalendar(zone);
+  const cutoff = syncCutoff(zone, scope);
   const parsed = documents.filter(doc => {
     const raw = record.safeParse(doc.data);
     return !raw.success || !isCalendarDate(raw.data.date) || raw.data.date >= cutoff;
@@ -108,7 +114,10 @@ export async function importBookingSnapshot(
     const mappedIds = new Set(mappings.map(mapping => mapping.parentId));
     const sourceIds = new Set(sources.map(source => source.id));
     const deleted = await tx.dateCarBooking.findMany({
-      where: { id: { in: mappings.filter(mapping => !sourceIds.has(mapping.id)).map(mapping => mapping.parentId) } },
+      where: {
+        id: { in: mappings.filter(mapping => !sourceIds.has(mapping.id)).map(mapping => mapping.parentId) },
+        date: { gte: cutoff },
+      },
       select: { id: true, date: true, carId: true },
     });
     const parsedIds = new Set(parsed.map(source => source.id));
@@ -168,14 +177,24 @@ export async function importBookingSnapshot(
     })).map(user => user.id));
     const recurrenceIds = [...new Set(allBookings.flatMap(booking => booking.recurrenceId ? [booking.recurrenceId] : []))];
     const tripIds = [...new Set(allBookings.flatMap(booking => booking.logged ? [booking.logged] : []))];
-    const recurrences = await tx.recurrence.findMany({ where: { id: { in: recurrenceIds } }, select: { id: true } });
+    const recurrences = await tx.recurrence.findMany({
+      where: { id: { in: recurrenceIds } }, select: { id: true, recurringEndDate: true },
+    });
     const recurrenceMappings = await tx.firebaseSyncRecurrenceDocument.findMany({ where: { projectId, id: { in: recurrenceIds } } });
-    const trips = await tx.trip.findMany({ where: { id: { in: tripIds } }, select: { id: true } });
+    const trips = await tx.trip.findMany({ where: { id: { in: tripIds } }, select: { id: true, timestamp: true } });
     const tripMappings = await tx.firebaseSyncTripDocument.findMany({ where: { projectId, id: { in: tripIds } } });
     const knownRecurrences = new Set(recurrences.map(item => item.id));
     const mappedRecurrences = new Set(recurrenceMappings.map(item => item.id));
     const knownTrips = new Set(trips.map(item => item.id));
     const mappedTrips = new Set(tripMappings.map(item => item.id));
+    const lockedRecurrences = new Set(recurrences
+      .filter(item => scope === 'recent' && item.recurringEndDate < cutoff
+        && recurrenceMappings.some(mapping => mapping.id === item.id && mapping.sourcePresent))
+      .map(item => item.id));
+    const cutoffInstant = startOfLocalDate(cutoff, resolvedTimezone);
+    const lockedTrips = new Set(trips
+      .filter(item => scope === 'recent' && item.timestamp < cutoffInstant && mappedTrips.has(item.id))
+      .map(item => item.id));
     const destinationCache = new Map<string, string | null>();
     const newBookings: Prisma.BookingCreateManyInput[] = [];
     const changedUsers: Prisma.BookingUserCreateManyInput[] = [];
@@ -191,17 +210,19 @@ export async function importBookingSnapshot(
         }
         let recurrenceId = booking.recurrenceId;
         if (recurrenceId) {
-          if (invalidRecurrenceIds?.has(recurrenceId)) {
+          if (requireSourceConfirmation && !sourceRecurrenceIds) {
+            throw new ImportError('MISSING_RECURRENCE', source.id);
+          } else if (invalidRecurrenceIds?.has(recurrenceId)) {
             if (source.date >= today) throw new ImportError('INVALID_RECURRENCE', source.id);
             recurrenceId = null;
             detachedRecurrences++;
+          } else if (sourceRecurrenceIds && !sourceRecurrenceIds.has(recurrenceId)
+            && !lockedRecurrences.has(recurrenceId)) {
+            if (source.date >= today) throw new ImportError('MISSING_RECURRENCE', source.id);
+            recurrenceId = null;
+            detachedRecurrences++;
           } else if (!knownRecurrences.has(recurrenceId)) {
-            if (source.date < today && sourceRecurrenceIds && !sourceRecurrenceIds.has(recurrenceId)) {
-              recurrenceId = null;
-              detachedRecurrences++;
-            } else {
-              throw new ImportError('MISSING_RECURRENCE', source.id);
-            }
+            throw new ImportError('MISSING_RECURRENCE', source.id);
           }
           if (recurrenceId && !mappedRecurrences.has(recurrenceId)) throw new ImportError('UNMANAGED_RECURRENCE', source.id);
         }
@@ -229,6 +250,10 @@ export async function importBookingSnapshot(
         }
         if (booking.logged) {
           if (invalidTripIds?.has(booking.logged)) throw new ImportError('INVALID_TRIP', source.id);
+          if ((requireSourceConfirmation && !sourceTripIds)
+            || (sourceTripIds && !sourceTripIds.has(booking.logged) && !lockedTrips.has(booking.logged))) {
+            throw new ImportError('MISSING_TRIP', source.id);
+          }
           if (!knownTrips.has(booking.logged)) {
             throw new ImportError('MISSING_TRIP', source.id);
           }
@@ -256,7 +281,9 @@ export async function importBookingSnapshot(
     await tx.booking.deleteMany({
       where: { parentId: { in: sources.map(source => source.id) }, id: { notIn: bookingIds } },
     });
-    await tx.firebaseSyncBookingDocument.deleteMany({ where: { projectId, id: { notIn: [...sourceIds] } } });
+    await tx.firebaseSyncBookingDocument.deleteMany({
+      where: { projectId, parentId: { in: deleted.map(parent => parent.id) } },
+    });
     await tx.dateCarBooking.deleteMany({ where: { id: { in: deleted.map(parent => parent.id) } } });
     const importedParents = await tx.dateCarBooking.findMany({
       where: { id: { in: sources.map(source => source.id) } }, include: bookingInclude,

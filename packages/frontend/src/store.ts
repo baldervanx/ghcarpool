@@ -144,7 +144,7 @@ export const fetchAuthState = createAsyncThunk(
             }
 
             const user = response as { id: string; email: string; isAdmin: boolean };
-            const config = await api.get<{ allowPastBookings: boolean }>('/config');
+            const config = await api.get<{ allowPastBookings: boolean; firebaseReadOnly: boolean }>('/config');
             const users = await dispatch(fetchUsers()).unwrap();
             await Promise.all([
                 dispatch(fetchCars()),
@@ -163,6 +163,7 @@ export const fetchAuthState = createAsyncThunk(
                 isMember: Boolean(matchedUser),
                 loading: false,
                 allowPastBookings: config.allowPastBookings === true,
+                firebaseReadOnly: config.firebaseReadOnly === true,
             }));
         } catch (error) {
             console.error('Session initialization failed:', error);
@@ -174,6 +175,7 @@ export const fetchAuthState = createAsyncThunk(
 // Auth Slice
 interface AuthState {
     allowPastBookings?: boolean;
+    firebaseReadOnly?: boolean;
     user: {
         uid: string;
         email: string;
@@ -191,10 +193,15 @@ const authSlice = createSlice({
         isMember: false,
         loading: true,
         allowPastBookings: false,
+        firebaseReadOnly: false,
     } as AuthState,
     reducers: {
         setAuthState: (state, action: PayloadAction<AuthState>) => {
-            return { ...state, ...action.payload, allowPastBookings: action.payload.allowPastBookings === true };
+            return {
+                ...state, ...action.payload,
+                allowPastBookings: action.payload.allowPastBookings === true,
+                firebaseReadOnly: action.payload.firebaseReadOnly === true,
+            };
         }
     },
     extraReducers: (builder) => {

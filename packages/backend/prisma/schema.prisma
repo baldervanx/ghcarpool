@@ -110,6 +110,11 @@ model DateCarBooking {
 }
 
 // Temporary bookkeeping for the isolated Firebase import.
+model FirebaseSyncState {
+  projectId     String   @id
+  initializedAt DateTime @default(now())
+}
+
 model FirebaseSyncBookingDocument {
   projectId String
   id       String

@@ -76,12 +76,19 @@ it.each([
   expect(allowsPastBookings()).toBe(allowed);
 
   const config = await request(app).get('/config');
-  expect(config.body).toEqual({ allowPastBookings: allowed });
+  expect(config.body).toEqual({ allowPastBookings: allowed, firebaseReadOnly: false });
   expect(config.headers['cache-control']).toBe('no-store');
   const response = await request(app).post('/bookings').send(payload);
   expect(response.status).toBe(allowed ? 201 : 400);
   expect(tx.booking.create).toHaveBeenCalledTimes(allowed ? 1 : 0);
   if (!allowed) expect(prisma.$transaction).not.toHaveBeenCalled();
+});
+
+it('reports Firebase read-only mode in the uncached runtime config', async () => {
+  process.env.FIREBASE_READ_ONLY = 'true';
+  const config = await request(app).get('/config');
+  expect(config.body.firebaseReadOnly).toBe(true);
+  expect(config.headers['cache-control']).toBe('no-store');
 });
 
 it.each([format(new Date(), 'yyyy-MM-dd'), '2099-01-15'])('accepts %s without enabling test mode', async date => {

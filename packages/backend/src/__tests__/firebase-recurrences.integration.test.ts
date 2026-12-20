@@ -164,6 +164,32 @@ isolated('Firebase recurrence import with isolated PostgreSQL', () => {
       .toBe(recurrenceId);
   });
 
+  it('does not use stale series metadata when it is outside the source query', async () => {
+    await importRecurrenceSnapshot(projectId, [document()]);
+    await expect(importBookingSnapshot(projectId, [booking()], new Set()))
+      .rejects.toMatchObject({ code: 'MISSING_RECURRENCE' });
+    const historical = booking();
+    historical.data.date = addCalendarDays(localClock().date, -1);
+    await importBookingSnapshot(projectId, [historical], new Set());
+    expect((await prisma.booking.findUniqueOrThrow({ where: { id: bookingId } })).recurrenceId).toBeNull();
+  });
+
+  it('ignores and retains series that ended before the query window', async () => {
+    const old = addCalendarDays(localClock().date, -400);
+    await importRecurrenceSnapshot(projectId, [document(recurrenceId, {
+      recurringStartDate: old, recurringEndDate: old,
+    })]);
+    expect(await prisma.recurrence.findUnique({ where: { id: recurrenceId } })).toBeNull();
+    await prisma.recurrence.create({
+      data: { id: recurrenceId, recurringStartDate: old, recurringEndDate: old, recurringDays: [0] },
+    });
+    await prisma.firebaseSyncRecurrenceDocument.create({ data: { projectId, id: recurrenceId } });
+    await importRecurrenceSnapshot(projectId, []);
+    expect(await prisma.firebaseSyncRecurrenceDocument.findUnique({
+      where: { projectId_id: { projectId, id: recurrenceId } },
+    })).toMatchObject({ sourcePresent: true });
+  });
+
   it('keeps metadata when a deletion arrives before a historical booking', async () => {
     await importRecurrenceSnapshot(projectId, [document()]);
     await importRecurrenceSnapshot(projectId, []);

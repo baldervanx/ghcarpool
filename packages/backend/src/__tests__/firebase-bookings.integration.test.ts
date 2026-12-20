@@ -155,6 +155,22 @@ it('excludes bookings older than one year without accepting an invalid date', as
     .rejects.toMatchObject({ code: 'INVALID_DATE' });
 });
 
+it('retains previously imported bookings outside the query window', async () => {
+  await importBookingSnapshot(projectId, []);
+  const id = `${prefix}-out-of-window`;
+  await prisma.dateCarBooking.create({
+    data: { id, date: addCalendarDays(localClock().date, -400), carId },
+  });
+  await prisma.firebaseSyncBookingDocument.create({ data: { projectId, id, parentId: id } });
+  await importBookingSnapshot(projectId, []);
+  expect(await prisma.dateCarBooking.findUnique({ where: { id } })).not.toBeNull();
+  expect(await prisma.firebaseSyncBookingDocument.findUnique({
+    where: { projectId_id: { projectId, id } },
+  })).not.toBeNull();
+  await prisma.firebaseSyncBookingDocument.delete({ where: { projectId_id: { projectId, id } } });
+  await prisma.dateCarBooking.delete({ where: { id } });
+});
+
 it('moves bookings between imported parents and removes only absent bookings', async () => {
   await importBookingSnapshot(projectId, []);
   const secondId = `${prefix}-move-parent`;
@@ -212,18 +228,18 @@ it('does not adopt an unrelated local parent with the same identity', async () =
 });
 
 it('reports import errors without exposing source contents', () => {
-  expect(importErrorDetails(new Error('private booking details'))).toEqual({ code: 'IMPORT_FAILED' });
+  expect(importErrorDetails(new Error('private booking details'))).toEqual({ code: 'IMPORT_FAILED', errorType: 'Error' });
 });
 
 it('applies listener snapshots to PostgreSQL, including deletions', async () => {
   let emit: ((snapshot: { docs: ReadonlyArray<{ id: string; data(): unknown }> }) => void) | undefined;
   const db: BookingSnapshotSource = {
-    collection: () => ({
+    collection: () => ({ where: () => ({
       onSnapshot: onNext => {
         emit = onNext;
         return () => {};
       },
-    }),
+    }) }),
   };
   const stop = listenToBookingChanges(db, projectId);
   const waitUntil = async (condition: () => Promise<boolean>) => {
@@ -254,7 +270,7 @@ it('reconciles an initially missing historical series when its source later appe
   const seriesId = `${prefix}-late-series`;
   const callbacks = new Map<string, (snapshot: { docs: ReadonlyArray<{ id: string; data(): unknown }> }) => void>();
   const db: BookingSnapshotSource = {
-    collection: name => ({ onSnapshot: onNext => { callbacks.set(name, onNext); return () => {}; } }),
+    collection: name => ({ where: () => ({ onSnapshot: onNext => { callbacks.set(name, onNext); return () => {}; } }) }),
   };
   const dependencies = {};
   const stopRecurrence = listenToRecurrenceChanges(db, projectId, dependencies);

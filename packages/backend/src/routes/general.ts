@@ -2,6 +2,7 @@ import { Router } from 'express';
 import prisma from '../db/prisma';
 import { requireAuth } from '../middleware/auth';
 import { allowsPastBookings } from '../lib/booking-policy';
+import { isFirebaseReadOnly } from '../fb-sync/config';
 import {
   serializeUser,
   serializeCar,
@@ -16,7 +17,10 @@ router.use(requireAuth);
 
 // Runtime capabilities must not be cached across environments.
 router.get('/config', (_req, res) => {
-  res.set('Cache-Control', 'no-store').json({ allowPastBookings: allowsPastBookings() });
+  res.set('Cache-Control', 'no-store').json({
+    allowPastBookings: allowsPastBookings(),
+    firebaseReadOnly: isFirebaseReadOnly(),
+  });
 });
 
 // GET /api/v1/users

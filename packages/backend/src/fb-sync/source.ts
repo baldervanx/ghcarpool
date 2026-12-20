@@ -29,9 +29,21 @@ export function sourceDate(value: unknown): Date | null {
   return value instanceof Date && Number.isFinite(value.getTime()) ? value : null;
 }
 
-export function importErrorDetails(error: unknown): { code: string; documentId?: string } {
+export function importErrorDetails(error: unknown): {
+  code: string; documentId?: string; errorType?: string; origin?: string;
+} {
   if (error instanceof ImportError) return { code: error.code, documentId: error.documentId };
   if (error instanceof Error && 'code' in error && typeof error.code === 'string'
     && /^P\d{4}$/.test(error.code)) return { code: error.code };
+  if (error instanceof Error) {
+    const type = /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.name) ? error.name : 'Error';
+    const frame = error.stack?.match(
+      /(?:^|\n)\s+at\s+[^\n]*[\\/]fb-sync[\\/]([a-z0-9-]+\.(?:ts|js)):(\d+):(\d+)\)?(?:\n|$)/i,
+    );
+    return {
+      code: 'IMPORT_FAILED', errorType: type,
+      ...(frame ? { origin: `${frame[1]}:${frame[2]}:${frame[3]}` } : {}),
+    };
+  }
   return { code: 'IMPORT_FAILED' };
 }

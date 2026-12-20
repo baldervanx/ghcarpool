@@ -101,6 +101,31 @@ isolated('Firebase trip import with isolated PostgreSQL', () => {
     expect(await prisma.trip.findUnique({ where: { id: tripId } })).toBeNull();
   });
 
+  it('retains previously imported trips outside the query window', async () => {
+    const old = new Date();
+    old.setUTCFullYear(old.getUTCFullYear() - 2);
+    await prisma.trip.create({
+      data: { id: tripId, carId, byUserId: userId, odo: 100, distance: 25, cost: 50, timestamp: old },
+    });
+    await prisma.firebaseSyncTripDocument.create({ data: { projectId, id: tripId } });
+    await importTripSnapshot(projectId, []);
+    expect(await prisma.trip.findUnique({ where: { id: tripId } })).not.toBeNull();
+    expect(await prisma.firebaseSyncTripDocument.findUnique({
+      where: { projectId_id: { projectId, id: tripId } },
+    })).not.toBeNull();
+    await expect(importBookingSnapshot(projectId, [{
+      id: parentId,
+      data: {
+        date: '2031-02-03', car: ref('cars', carId),
+        bookings: [{
+          id: `${prefix}-booking`, startTime: 480, endTime: 540,
+          byUser: ref('users', userId), logged: ref('trips', tripId),
+        }],
+      },
+    }], undefined, undefined, undefined, new Set(), true))
+      .rejects.toMatchObject({ code: 'MISSING_TRIP' });
+  });
+
   it('rejects invalid snapshots and never adopts an unrelated trip', async () => {
     await importTripSnapshot(projectId, [document()]);
     await expect(importTripSnapshot(projectId, [document({ timestamp: null })]))
@@ -125,27 +150,16 @@ isolated('Firebase trip import with isolated PostgreSQL', () => {
     expect((await prisma.trip.findUniqueOrThrow({ where: { id: tripId } })).odo).toBe(1);
   });
 
-  it('quarantines incomplete trips older than a year without adopting stale data for bookings', async () => {
+  it('ignores trips older than a year and rejects invalid recent trips', async () => {
     const old = new Date();
     old.setUTCFullYear(old.getUTCFullYear() - 2);
     await importTripSnapshot(projectId, [document({ timestamp: old })]);
-    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await prisma.trip.findUnique({ where: { id: tripId } })).toBeNull();
     const invalid = document({ timestamp: old, byUser: undefined });
     const valid = { ...document(), id: `${prefix}-valid` };
     await importTripSnapshot(projectId, [invalid, valid]);
-    expect(warn).toHaveBeenCalledWith(
-      '[firebase-sync] old trip quarantined', { documentId: tripId, code: 'INVALID_USER' },
-    );
-    expect(await prisma.trip.findUnique({ where: { id: tripId } })).not.toBeNull();
+    expect(await prisma.trip.findUnique({ where: { id: tripId } })).toBeNull();
     expect(await prisma.trip.findUnique({ where: { id: valid.id } })).not.toBeNull();
-    await expect(importBookingSnapshot(projectId, [{
-      id: parentId,
-      data: {
-        date: '2031-02-03', car: ref('cars', carId),
-        bookings: [{ id: `${prefix}-booking`, startTime: 480, endTime: 540,
-          byUser: ref('users', userId), logged: ref('trips', tripId) }],
-      },
-    }], undefined, undefined, new Set([tripId]))).rejects.toMatchObject({ code: 'INVALID_TRIP' });
     await expect(importTripSnapshot(projectId, [document({ byUser: undefined })]))
       .rejects.toMatchObject({ code: 'INVALID_USER' });
     await expect(importTripSnapshot(projectId, [document({ timestamp: null })]))

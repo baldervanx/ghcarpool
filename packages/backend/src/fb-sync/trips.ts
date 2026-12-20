@@ -2,10 +2,9 @@ import { z } from 'zod';
 import prisma from '../db/prisma';
 import { serializeTrip } from '../lib/serializers';
 import { sendEvent } from '../lib/sse';
-import { localClock } from '../domain/time';
 import type { Prisma } from '../generated/prisma/client';
 import { ImportError, reference, sourceDate, type SourceDocument } from './source';
-import { syncCalendar } from './calendar';
+import { startOfLocalDate, syncCalendar, syncCutoff, type SyncScope } from './calendar';
 
 const integer = z.number().int().min(-2147483648).max(2147483647);
 const tripSchema = z.object({
@@ -52,25 +51,40 @@ export function inspectTripDocuments(documents: SourceDocument[]) {
   return { valid, invalid };
 }
 
-export async function importTripSnapshot(projectId: string, documents: SourceDocument[]): Promise<void> {
+export function tripsInWindow(documents: SourceDocument[], cutoff: string, timezone: string): SourceDocument[] {
+  const start = startOfLocalDate(cutoff, timezone).getTime();
+  return documents.filter(doc => {
+    const raw = z.record(z.string(), z.unknown()).safeParse(doc.data);
+    const timestamp = raw.success ? sourceDate(raw.data.timestamp) : null;
+    return !timestamp || timestamp.getTime() >= start;
+  });
+}
+
+export async function importTripSnapshot(projectId: string, documents: SourceDocument[], timezoneOverride?: string, scope: SyncScope = 'initial'): Promise<void> {
   if (new Set(documents.map(doc => doc.id)).size !== documents.length) {
     throw new ImportError('DUPLICATE_IDENTITY', 'snapshot');
   }
-  const { valid: sources, invalid } = inspectTripDocuments(documents);
   const settings = await prisma.settings.findUnique({ where: { id: 'main' }, select: { timezone: true } });
-  const { cutoff, timezone } = syncCalendar(settings?.timezone);
-  for (const { doc, error } of invalid) {
-    const raw = z.record(z.string(), z.unknown()).safeParse(doc.data);
-    const timestamp = raw.success ? sourceDate(raw.data.timestamp) : null;
-    if (!timestamp || localClock(timestamp, timezone).date >= cutoff) throw error;
-  }
+  const zone = timezoneOverride ?? settings?.timezone;
+  const { timezone } = syncCalendar(zone);
+  const cutoff = syncCutoff(zone, scope);
+  const inWindow = tripsInWindow(documents, cutoff, timezone);
+  const { valid: sources, invalid } = inspectTripDocuments(inWindow);
+  if (invalid.length) throw invalid[0].error;
   const result = await prisma.$transaction(async tx => {
     // Booking links and trip deletions must be serialized across the two listeners.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('firebase-booking-import', 0))`;
     const mappings = await tx.firebaseSyncTripDocument.findMany({ where: { projectId } });
     const mappedIds = new Set(mappings.map(mapping => mapping.id));
-    const sourceIds = new Set(documents.map(doc => doc.id));
-    const deletedIds = mappings.filter(mapping => !sourceIds.has(mapping.id)).map(mapping => mapping.id);
+    const sourceIds = new Set(inWindow.map(doc => doc.id));
+    const absent = await tx.trip.findMany({
+      where: { id: { in: mappings.filter(mapping => !sourceIds.has(mapping.id)).map(mapping => mapping.id) } },
+      select: { id: true, timestamp: true },
+    });
+    const start = startOfLocalDate(cutoff, timezone).getTime();
+    const deletedIds = absent
+      .filter(trip => trip.timestamp.getTime() >= start)
+      .map(trip => trip.id);
     if (await tx.booking.findFirst({ where: { logged: { in: deletedIds } }, select: { id: true } })) {
       throw new ImportError('TRIP_STILL_REFERENCED', 'snapshot');
     }
@@ -131,7 +145,4 @@ export async function importTripSnapshot(projectId: string, documents: SourceDoc
   });
   for (const trip of result.trips) sendEvent('trips', result.changed.get(trip.id)!, serializeTrip(trip));
   for (const id of result.deletedIds) sendEvent('trips', 'remove', { id });
-  for (const { doc, error } of invalid) {
-    console.warn('[firebase-sync] old trip quarantined', { documentId: doc.id, code: error.code });
-  }
 }

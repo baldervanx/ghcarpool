@@ -10,16 +10,20 @@ describe('runtime booking test mode', () => {
       id: 'u1', email: 'anna@example.com', isAdmin: false,
     })));
     for (const allowPastBookings of [true, false]) {
-      server.use(http.get('/api/v1/config', () => HttpResponse.json({ allowPastBookings })));
+      server.use(http.get('/api/v1/config', () => HttpResponse.json({
+        allowPastBookings, firebaseReadOnly: allowPastBookings,
+      })));
       await store.dispatch(fetchAuthState());
       expect(store.getState().auth.allowPastBookings).toBe(allowPastBookings);
+      expect(store.getState().auth.firebaseReadOnly).toBe(allowPastBookings);
       expect(store.getState().auth.isMember).toBe(true);
     }
   });
 
   it('clears the flag when auth state is reset', () => {
-    store.dispatch(setAuthState({ ...store.getState().auth, allowPastBookings: true }));
+    store.dispatch(setAuthState({ ...store.getState().auth, allowPastBookings: true, firebaseReadOnly: true }));
     store.dispatch(setAuthState({ user: null, isMember: false, loading: false }));
     expect(store.getState().auth.allowPastBookings).toBe(false);
+    expect(store.getState().auth.firebaseReadOnly).toBe(false);
   });
 });

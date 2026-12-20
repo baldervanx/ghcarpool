@@ -133,22 +133,58 @@ En **experimentell import av bokningar, serier och resor** kan verifieras i isol
 `NODE_ENV=development`, `FIREBASE_SYNC=emulator`,
 `FIREBASE_SYNC_PROJECT_ID=demo-carpool` och
 `FIRESTORE_EMULATOR_HOST=127.0.0.1:8080`. Starta emulatorn separat med samma
-projekt-ID. Synkningen är avstängd som standard och avvisar produktionsmiljö,
-andra projekt-ID:n än `demo-...` och icke-lokala emulatoradresser.
+projekt-ID. Synkningen är avstängd som standard. Emulatorläget avvisar
+produktionsmiljö, andra projekt-ID:n än `demo-...` och icke-lokala emulatoradresser.
 `DATABASE_URL` måste peka på en lokal
 PostgreSQL-databas med `_test_` i namnet. Använd en separat testdatabas, kör
 projektets Prisma-migrationer på den och skapa först motsvarande användare,
 bilar och eventuella destinationer med samma ID som i emulatorn. Kör bara en
 backendinstans mot testdatabasen; ett databaslås förhindrar en andra lyssnare.
 
-Importen läser hela samlingarna `date-car-bookings`, `recurrence` och `trips` vid start och
-vid ändring, men importerar bara bokningar från det senaste året och framåt.
-Den uppdaterar poster och deltagare i transaktioner och tar bort
-tidigare importerade dokument som saknas i Firebase. Rader som inte tillhör
-importen övertas eller raderas inte. En resa som fortfarande refereras av en
+Första importen hämtar bokningar från det senaste året och framåt, resor med
+Firestore-tidsstämpel från samma lokala datum och serier som slutar inom eller
+efter perioden. När alla tre samlingarna har importerats sparas en markering
+per Firebase-projekt i PostgreSQL och lyssnarna växlar till de senaste 30
+dagarna och framåt. Vid omstart och när applikationen öppnar en misslyckad
+lyssnare på nytt används detta senare intervall. Den första växlingen läser de
+senaste 30 dagarna en extra gång. Om den första importen avbryts innan alla
+samlingar är klara kan den behöva upprepas.
+
+Det finns ingen schemalagd daglig omläsning. En vanlig ändring bearbetar hela
+den aktuella snapshoten lokalt, men innebär inte att alla dokument läses om
+från Firestore. Datumgränsen följer tidszonen som var inställd när synkningen
+startades; en ändring av tidszonen kräver omstart. Lyssnarens frågegräns är
+fast medan den är ansluten och beräknas på nytt vid återanslutning.
+Firestore-biblioteket kan dock själv återansluta vid tillfälliga avbrott utan
+att meddela applikationen. Då behålls den ursprungliga frågegränsen, som kan
+vara äldre än 30 dagar, och en återläsning av mer data kan inte uteslutas.
+För att gränsen inte ska bli kvar på samma datum öppnas lyssnarna planerat på
+nytt var 30:e dag. Då läses de senaste 30 dagarna och framtiden om, inte hela
+den ursprungliga ettårsperioden.
+
+Äldre data antas vara låst. Om synkningen är avstängd längre än 30 dagar kan
+ändringar som gjordes under avbrottet hinna hamna utanför återhämtningsfönstret.
+Att ta bort projektets importmarkering utlöser en ny ettårsimport och ska bara
+göras avsiktligt efter noggrann kontroll av datat och konsekvenserna.
+
+Firestore exkluderar dokument som saknar frågans datumfält eller har en annan
+datatyp. Bokningsdatum och seriens slutdatum måste vara ISO-datumsträngar;
+resans `timestamp` måste vara en Firestore-tidsstämpel. Dokument som inte kan
+matcha frågan kan därför inte upptäckas av synkningen. Om ett redan importerat
+dokument får ett felaktigt frågefält kan det uppfattas som borttaget ur
+intervallet. Under återhämtning får
+en bokning behålla kopplingar till äldre, tidigare importerade resor och serier.
+En historisk boknings seriekoppling kan annars tas bort i läskopian om serien
+saknas; motsvarande aktuella eller framtida bokningar stoppas. Reselänkar som
+inte kan bekräftas stoppar importen. Tidigare importerade poster utanför
+perioden lämnas orörda, inte tolkade som raderade.
+
+Importen uppdaterar poster och deltagare i transaktioner och tar bort
+tidigare importerade dokument inom perioden som saknas i frågeresultatet.
+Rader som inte tillhör importen övertas eller raderas inte. En resa som fortfarande refereras av en
 bokning tas inte bort förrän bokningsändringen har importerats. Seriemetadata
-för ett borttaget källdokument markeras och behålls tills avstämning kan avgöra
-att inga ännu ej importerade bokningar refererar till det. Saknade
+som inte längre matchar frågan markeras och behålls; frågeresultatet kan inte
+visa om källdokumentet raderats eller hamnat utanför perioden. Saknade
 referenser och motstridiga ID:n ger loggade fel och omförsök, inte partiell
 import. Skrivningar till bokningar, resor och administration spärras i detta läge.
 
@@ -156,10 +192,11 @@ Historiska krockar mellan datum/bil-dokument med en bokning vardera kan lösas
 genom att välja dokumentet med senaste skapandetid. Denna tid behöver inte vara
 bokningens egen skapandetid. Saknade seriekopplingar tas endast bort från
 läskopian för historiska bokningar efter att källsnapshoten bekräftat att serien
-saknas. Fritextdestinationer bevaras. Dagens och framtida bokningar omfattas inte
-av dessa historiska undantag; olösta identitets- och seriekonflikter stoppar importen.
+inte finns inom perioden. Fritextdestinationer bevaras. Dagens och framtida
+bokningar omfattas inte av dessa historiska undantag; olösta identitets- och
+seriekonflikter stoppar importen.
 
-Ogiltiga serier med passerade datum samt ofullständiga resor äldre än ett år
+Ogiltiga serier med passerade datum som omfattas av frågan
 karantänmärks i loggen och ändras inte i Firebase. Tidigare importerade versioner
 behålls men får inte användas av nya bokningar som refererar till felaktiga
 källdokument. Historiska bokningar kan tappa kopplingen till en ogiltig serie;
@@ -167,12 +204,47 @@ felaktiga reselänkar avvisas. Vid korrigering i källan importeras dokumenten i
 
 Detta är ännu **inte en fullständig beta-synkning**. Andra olösta konflikter kan
 stoppa aktuella uppdateringar, och synkhälsa och återhämtning med produktionsdata
-är ännu inte verifierade. Lyssnarna är
-begränsade till emulatorn och inte avsedda för produktionsdata.
+är ännu inte verifierade.
+
+Ett uttryckligt läsläge för riktigt Firebase finns. Befintliga PostgreSQL-poster
+utan synkmappning får inte övertas automatiskt. För den första serverimporten
+finns ett separat engångskommando som rensar bokningar, resor och serier men
+bevarar kataloger och inloggning. Kör det endast mot en avsiktligt vald databas
+med alla äldre backendinstanser stoppade; se underhållsordningen i ghserver.
+Serverns kataloger måste kontrolleras och övervakning för synkhälsa återstår.
+Läget kräver `NODE_ENV=production`, `FIREBASE_SYNC=live`,
+`FIREBASE_SYNC_PROJECT_ID` och samma värde i `FIREBASE_SYNC_APPROVED_PROJECT_ID`.
+Ange även databasens namn, värd och port från `DATABASE_URL` uttryckligen i
+`FIREBASE_SYNC_APPROVED_DATABASE`, `FIREBASE_SYNC_APPROVED_DATABASE_HOST` och
+`FIREBASE_SYNC_APPROVED_DATABASE_PORT`. `GOOGLE_APPLICATION_CREDENTIALS` ska
+vara en absolut sökväg till en skyddad servicekontofil för samma projekt.
+Emulatorinställningar och motstridiga projekt-ID:n avvisas.
+
+Synken skriver inte till Firebase. Rättigheterna på tjänstekontot kontrolleras
+däremot inte av appen; ett konto med breda rättigheter kan användas av annan
+kod eller den som får tillgång till nyckeln. Läsbegränsade rättigheter är
+säkrare. PostgreSQL uppdateras av synkningen och lokala skrivningar av
+bokningar, resor och administration spärras i detta läge.
 
 `FIREBASE_READ_ONLY=true` behåller serverns skrivspärr för bokningar, resor
 och administration även när `FIREBASE_SYNC=off`. Det gör inte de befintliga
 uppgifterna aktuella: när lyssnaren stoppas kan läskopian bli inaktuell.
+Appen visar en skrivskyddsvarning i detta läge. Den ordinarie skrivkoden för
+PostgreSQL finns kvar, men skrivningar från nya appen till Firebase är ännu
+inte implementerade.
+
+Lyssnarstarter, slutförda importer, importfel och rapporterade lyssnarfel
+loggas med samling och felkod; kända importfel innehåller även dokument-ID.
+För okända importfel loggas feltyp och, när den kan identifieras, kodposition,
+men inte felmeddelandets innehåll. Omförsök ökar från fem sekunder till högst
+fem minuter. Firestore-biblioteket hanterar vissa tillfälliga anslutningsfel
+internt utan att rapportera dem till appen, så frånvaro av fel i loggen
+garanterar inte att synkningen är aktuell.
+
+På GHServer använder containern systemd-journalen, till exempel
+`journalctl --user -u ghcarpool.service --since "1 day ago" --no-pager`.
+Journalen är beständig över omstarter men roteras och ger ingen garanti för hur
+länge enskilda fel sparas.
 
 För det automatiska integrationstestet, starta en separat Firestore-emulator
 för `demo-carpool` på `127.0.0.1:18573` och använd en migrerad, tom testdatabas

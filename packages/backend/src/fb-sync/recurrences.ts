@@ -3,7 +3,7 @@ import prisma from '../db/prisma';
 import { bookingInclude, publishBookingParent } from '../lib/booking-events';
 import { isCalendarDate, isRecurringDays } from '../lib/recurrence';
 import { ImportError, sourceDate, type SourceDocument } from './source';
-import { syncCalendar } from './calendar';
+import { syncCalendar, syncCutoff, type SyncScope } from './calendar';
 
 const recurrenceSchema = z.object({
   isMultiDay: z.boolean().nullable().optional(),
@@ -50,13 +50,24 @@ export function inspectRecurrenceDocuments(documents: SourceDocument[]) {
   return { valid, invalid };
 }
 
-export async function importRecurrenceSnapshot(projectId: string, documents: SourceDocument[]): Promise<void> {
+export function recurrencesInWindow(documents: SourceDocument[], cutoff: string): SourceDocument[] {
+  return documents.filter(doc => {
+    const raw = z.record(z.string(), z.unknown()).safeParse(doc.data);
+    const end = raw.success ? raw.data.recurringEndDate : undefined;
+    return !isCalendarDate(end) || end >= cutoff;
+  });
+}
+
+export async function importRecurrenceSnapshot(projectId: string, documents: SourceDocument[], timezone?: string, scope: SyncScope = 'initial'): Promise<void> {
   if (new Set(documents.map(doc => doc.id)).size !== documents.length) {
     throw new ImportError('DUPLICATE_IDENTITY', 'snapshot');
   }
-  const { valid: sources, invalid } = inspectRecurrenceDocuments(documents);
   const settings = await prisma.settings.findUnique({ where: { id: 'main' }, select: { timezone: true } });
-  const { today } = syncCalendar(settings?.timezone);
+  const zone = timezone ?? settings?.timezone;
+  const { today } = syncCalendar(zone);
+  const cutoff = syncCutoff(zone, scope);
+  const inWindow = recurrencesInWindow(documents, cutoff);
+  const { valid: sources, invalid } = inspectRecurrenceDocuments(inWindow);
   for (const { doc, error } of invalid) {
     const raw = z.record(z.string(), z.unknown()).safeParse(doc.data);
     const start = raw.success ? raw.data.recurringStartDate : undefined;
@@ -68,10 +79,15 @@ export async function importRecurrenceSnapshot(projectId: string, documents: Sou
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('firebase-booking-import', 0))`;
     const mappings = await tx.firebaseSyncRecurrenceDocument.findMany({ where: { projectId } });
     const mappedIds = new Set(mappings.map(mapping => mapping.id));
-    const sourceIds = new Set(documents.map(source => source.id));
-    const missingIds = mappings.filter(mapping => !sourceIds.has(mapping.id)).map(mapping => mapping.id);
+    const sourceIds = new Set(inWindow.map(source => source.id));
+    const absent = await tx.recurrence.findMany({
+      where: { id: { in: mappings.filter(mapping => !sourceIds.has(mapping.id)).map(mapping => mapping.id) } },
+      select: { id: true, recurringEndDate: true },
+    });
+    const missingIds = absent.filter(item => item.recurringEndDate >= cutoff).map(item => item.id);
+    const missingSet = new Set(missingIds);
     const newlyMissingIds = mappings
-      .filter(mapping => mapping.sourcePresent && !sourceIds.has(mapping.id)).map(mapping => mapping.id);
+      .filter(mapping => mapping.sourcePresent && missingSet.has(mapping.id)).map(mapping => mapping.id);
     await tx.firebaseSyncRecurrenceDocument.updateMany({
       where: { projectId, id: { in: missingIds } }, data: { sourcePresent: false },
     });

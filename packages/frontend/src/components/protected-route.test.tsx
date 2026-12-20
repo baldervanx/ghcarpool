@@ -31,5 +31,16 @@ describe('ProtectedRoute', () => {
     }));
     render(<Provider store={store}><MemoryRouter><ProtectedRoute><div>Protected</div></ProtectedRoute></MemoryRouter></Provider>);
     expect(screen.getByText('Protected')).toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('warns authenticated members when synchronized data is read-only', () => {
+    store.dispatch(setAuthState({
+      user: { uid: 'u1', user_id: 'u1', email: 'me@example.com', isAdmin: false },
+      isMember: true, loading: false, firebaseReadOnly: true,
+    }));
+    render(<Provider store={store}><MemoryRouter><ProtectedRoute><div>Protected</div></ProtectedRoute></MemoryRouter></Provider>);
+    expect(screen.getByRole('status')).toHaveTextContent('Gör ändringar i den gamla appen');
+    expect(screen.getByText('Protected')).toBeInTheDocument();
   });
 });

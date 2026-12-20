@@ -10,6 +10,7 @@ export interface TripDto {
   byUser: { id: string };
   users: { id: string }[];
   timestamp: string;
+  timestampISO: string;
 }
 
 export interface CreateTripPayload {

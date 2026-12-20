@@ -118,6 +118,21 @@ model FirebaseSyncBookingDocument {
   @@id([projectId, id])
 }
 
+model FirebaseSyncTripDocument {
+  projectId String
+  id        String @unique
+
+  @@id([projectId, id])
+}
+
+model FirebaseSyncRecurrenceDocument {
+  projectId     String
+  id            String  @unique
+  sourcePresent Boolean @default(true)
+
+  @@id([projectId, id])
+}
+
 model Recurrence {
   id                 String   @id
   isMultiDay         Boolean? // null = legacy series whose kind could not be established
@@ -139,6 +154,7 @@ model Booking {
   distance      Int             @default(0)
   destination   Destination?    @relation(fields: [destinationId], references: [id])
   destinationId String?
+  destinationText String?
   comment       String?
   recurrenceId  String?
   recurrence    Recurrence?     @relation(fields: [recurrenceId], references: [id], onDelete: Restrict)

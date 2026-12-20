@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import prisma from '../db/prisma';
 import { importBookingSnapshot, importErrorDetails } from '../fb-sync/bookings';
-import { listenToBookingChanges, type BookingSnapshotSource } from '../fb-sync/booking-listener';
+import { listenToBookingChanges, listenToRecurrenceChanges, type BookingSnapshotSource } from '../fb-sync/booking-listener';
 import { assertBookingTestDatabase } from './booking-test-database';
+import { addCalendarDays, localClock } from '../domain/time';
+import { bookingInclude } from '../lib/booking-events';
+import { serializeDateCarBooking } from '../lib/serializers';
 
 const prefix = `fb-${randomUUID()}`;
 const userId = `${prefix}-user`;
@@ -83,6 +86,101 @@ it('does not partially apply an invalid snapshot', async () => {
   expect((await prisma.booking.findUniqueOrThrow({ where: { id: bookingId } })).startTime).toBe(480);
 });
 
+it('preserves free-text destinations and clears them when the source becomes empty', async () => {
+  await importBookingSnapshot(projectId, [document({ destination: 'En egen plats' })]);
+  const parent = await prisma.dateCarBooking.findUniqueOrThrow({ where: { id: parentId }, include: bookingInclude });
+  expect(serializeDateCarBooking(parent).bookings[0]).toMatchObject({
+    destination: 'En egen plats', destinationName: 'En egen plats',
+  });
+  await importBookingSnapshot(projectId, [document({ destination: '' })]);
+  const booking = await prisma.booking.findUniqueOrThrow({ where: { id: bookingId } });
+  expect(booking.destinationText).toBeNull();
+  expect(booking.destinationId).toBeNull();
+});
+
+it('only detaches missing historical series after their absence is confirmed', async () => {
+  await importBookingSnapshot(projectId, []);
+  const date = addCalendarDays(localClock().date, -3);
+  const history = { ...document({ recurrenceId: `${prefix}-missing-series` }), data: {
+    ...document({ recurrenceId: `${prefix}-missing-series` }).data, date,
+  } };
+  await expect(importBookingSnapshot(projectId, [history]))
+    .rejects.toMatchObject({ code: 'MISSING_RECURRENCE' });
+  await expect(importBookingSnapshot(projectId, [history], new Set([`${prefix}-missing-series`])))
+    .rejects.toMatchObject({ code: 'MISSING_RECURRENCE' });
+  await importBookingSnapshot(projectId, [history], new Set());
+  expect((await prisma.booking.findUniqueOrThrow({ where: { id: bookingId } })).recurrenceId).toBeNull();
+  await importBookingSnapshot(projectId, []);
+  await expect(importBookingSnapshot(projectId, [document({ recurrenceId: `${prefix}-missing-series` })], new Set()))
+    .rejects.toMatchObject({ code: 'MISSING_RECURRENCE' });
+});
+
+it('uses document creation time only for resolvable historical overlaps and handles winner changes', async () => {
+  await importBookingSnapshot(projectId, []);
+  const date = addCalendarDays(localClock().date, -4);
+  const old = { ...document(), data: { ...document().data, date }, createTime: new Date('2020-01-01T00:00:00Z') };
+  const newer = {
+    ...old, id: `${prefix}-newer-parent`, createTime: new Date('2021-01-01T00:00:00Z'),
+    data: { ...old.data, bookings: [{ ...old.data.bookings[0], id: `${prefix}-newer-booking` }] },
+  };
+  await importBookingSnapshot(projectId, [old, newer]);
+  expect(await prisma.dateCarBooking.findUnique({ where: { id: parentId } })).toBeNull();
+  expect(await prisma.booking.findUnique({ where: { id: newer.data.bookings[0].id } })).not.toBeNull();
+
+  await importBookingSnapshot(projectId, [old]);
+  expect(await prisma.dateCarBooking.findUnique({ where: { id: newer.id } })).toBeNull();
+  expect(await prisma.booking.findUnique({ where: { id: bookingId } })).not.toBeNull();
+
+  await expect(importBookingSnapshot(projectId, [old, { ...newer, createTime: old.createTime }]))
+    .rejects.toMatchObject({ code: 'DUPLICATE_IDENTITY' });
+  await expect(importBookingSnapshot(projectId, [old, { ...newer, createTime: undefined }]))
+    .rejects.toMatchObject({ code: 'DUPLICATE_IDENTITY' });
+  await expect(importBookingSnapshot(projectId, [old, {
+    ...newer, data: { ...newer.data, bookings: [{ ...newer.data.bookings[0], startTime: 540, endTime: 600 }] },
+  }])).rejects.toMatchObject({ code: 'DUPLICATE_IDENTITY' });
+  const today = localClock().date;
+  await expect(importBookingSnapshot(projectId, [
+    { ...old, data: { ...old.data, date: today } },
+    { ...newer, data: { ...newer.data, date: today } },
+  ])).rejects.toMatchObject({ code: 'DUPLICATE_IDENTITY' });
+});
+
+it('excludes bookings older than one year without accepting an invalid date', async () => {
+  await importBookingSnapshot(projectId, []);
+  const old = { id: `${prefix}-old`, data: { date: addCalendarDays(localClock().date, -400), bookings: 'invalid' } };
+  await importBookingSnapshot(projectId, [old, document()]);
+  expect(await prisma.dateCarBooking.findUnique({ where: { id: old.id } })).toBeNull();
+  expect(await prisma.booking.findUnique({ where: { id: bookingId } })).not.toBeNull();
+  await expect(importBookingSnapshot(projectId, [{ id: old.id, data: { date: 'not-a-date' } }]))
+    .rejects.toMatchObject({ code: 'INVALID_DATE' });
+});
+
+it('moves bookings between imported parents and removes only absent bookings', async () => {
+  await importBookingSnapshot(projectId, []);
+  const secondId = `${prefix}-move-parent`;
+  const removedId = `${prefix}-removed-booking`;
+  const makeSecond = (bookings: unknown[]) => ({
+    id: secondId,
+    data: { date: '2030-01-05', car: ref('cars', carId), bookings },
+  });
+  const moved = {
+    id: bookingId, startTime: 480, endTime: 540,
+    byUser: ref('users', userId), users: [ref('users', secondUserId)],
+  };
+  await importBookingSnapshot(projectId, [
+    document(),
+    makeSecond([{ ...moved, id: removedId }]),
+  ]);
+  await importBookingSnapshot(projectId, [
+    { ...document(), data: { ...document().data, bookings: [] } },
+    makeSecond([moved]),
+  ]);
+  const booking = await prisma.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { users: true } });
+  expect(booking.parentId).toBe(secondId);
+  expect(booking.users.map(user => user.userId)).toEqual([secondUserId]);
+  expect(await prisma.booking.findUnique({ where: { id: removedId } })).toBeNull();
+});
+
 it('rolls back changes when a referenced user is missing', async () => {
   await importBookingSnapshot(projectId, [document()]);
   const second = {
@@ -148,6 +246,47 @@ it('applies listener snapshots to PostgreSQL, including deletions', async () => 
     await waitUntil(async () => !await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));
   } finally {
     stop();
+  }
+});
+
+it('reconciles an initially missing historical series when its source later appears', async () => {
+  await importBookingSnapshot(projectId, []);
+  const seriesId = `${prefix}-late-series`;
+  const callbacks = new Map<string, (snapshot: { docs: ReadonlyArray<{ id: string; data(): unknown }> }) => void>();
+  const db: BookingSnapshotSource = {
+    collection: name => ({ onSnapshot: onNext => { callbacks.set(name, onNext); return () => {}; } }),
+  };
+  const dependencies = {};
+  const stopRecurrence = listenToRecurrenceChanges(db, projectId, dependencies);
+  const stopBookings = listenToBookingChanges(db, projectId, dependencies);
+  const date = addCalendarDays(localClock().date, -3);
+  const history = document({ recurrenceId: seriesId });
+  const waitUntil = async (condition: () => Promise<boolean>) => {
+    for (let attempt = 0; attempt < 150; attempt++) {
+      if (await condition()) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error('Timed out waiting for recurrence reconciliation');
+  };
+  try {
+    callbacks.get('recurrence')!({ docs: [] });
+    callbacks.get('date-car-bookings')!({ docs: [{
+      id: history.id, data: () => ({ ...history.data, date }),
+    }] });
+    await waitUntil(async () => !!await prisma.booking.findUnique({ where: { id: bookingId } }));
+    expect((await prisma.booking.findUniqueOrThrow({ where: { id: bookingId } })).recurrenceId).toBeNull();
+    callbacks.get('recurrence')!({ docs: [{
+      id: seriesId, data: () => ({
+        isMultiDay: false, recurringStartDate: date, recurringEndDate: date, recurringDays: [0],
+      }),
+    }] });
+    await waitUntil(async () => (await prisma.booking.findUnique({ where: { id: bookingId } }))?.recurrenceId === seriesId);
+  } finally {
+    stopBookings();
+    stopRecurrence();
+    await importBookingSnapshot(projectId, []);
+    await prisma.firebaseSyncRecurrenceDocument.deleteMany({ where: { projectId, id: seriesId } });
+    await prisma.recurrence.deleteMany({ where: { id: seriesId } });
   }
 });
 });

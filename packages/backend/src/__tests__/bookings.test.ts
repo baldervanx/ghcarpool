@@ -194,6 +194,7 @@ describe('POST /api/v1/bookings', () => {
 
     const parentId = createRes.body.id;
     const bookingId = createRes.body.bookings[0].id;
+    await prisma.booking.update({ where: { id: bookingId }, data: { destinationText: 'Äldre fritext' } });
 
     const updateRes = await userAgent.post('/api/v1/bookings').send({
       date: UPDATE_DATE,
@@ -208,6 +209,7 @@ describe('POST /api/v1/bookings', () => {
     expect(updateRes.status).toBe(200);
     const updated = updateRes.body.bookings.find((b: { id: string }) => b.id === bookingId);
     expect(updated?.endTime).toBe(780);
+    expect(updated?.destination).toBe('');
 
     // Städa upp
     await prisma.booking.deleteMany({ where: { parent: { date: UPDATE_DATE, carId } } });

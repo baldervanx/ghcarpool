@@ -6,8 +6,8 @@
  * Nyckelformat: "bookings:month:yyyy-MM"
  * Värdeformat:  { version: 2, bookings: DateCarBooking[], cachedAt: ISO8601 }
  *
- * Låsta månader (14 dagar efter endOfMonth) cachas permanent utan TTL.
- * Icke-låsta månader cachas men uppdateras alltid vid delta-sync.
+ * Cache visas direkt men månader hämtas på nytt för att upptäcka raderingar
+ * och äldre ändringar som inte kan representeras med en deltafråga.
  */
 
 import type { DateCarBooking } from '@/store';

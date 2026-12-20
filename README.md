@@ -129,7 +129,7 @@ data och är aldrig en del av normal release eller startup.
 
 ### Experimentell Firebase-synkning
 
-En **experimentell bokningsimport** kan verifieras i isolerad miljö. Sätt
+En **experimentell import av bokningar, serier och resor** kan verifieras i isolerad miljö. Sätt
 `NODE_ENV=development`, `FIREBASE_SYNC=emulator`,
 `FIREBASE_SYNC_PROJECT_ID=demo-carpool` och
 `FIRESTORE_EMULATOR_HOST=127.0.0.1:8080`. Starta emulatorn separat med samma
@@ -141,17 +141,34 @@ projektets Prisma-migrationer på den och skapa först motsvarande användare,
 bilar och eventuella destinationer med samma ID som i emulatorn. Kör bara en
 backendinstans mot testdatabasen; ett databaslås förhindrar en andra lyssnare.
 
-Importen läser hela samlingen `date-car-bookings` vid start och vid ändring,
-uppdaterar bokningar och deltagare i en transaktion och tar bort tidigare
-importerade dokument som saknas i Firebase. Rader som inte tillhör importen
-övertas eller raderas inte. Saknade referenser och motstridiga ID:n ger loggade
-fel och omförsök, inte partiell import. Skrivningar till bokningar, resor och
-administration spärras i detta läge.
+Importen läser hela samlingarna `date-car-bookings`, `recurrence` och `trips` vid start och
+vid ändring, men importerar bara bokningar från det senaste året och framåt.
+Den uppdaterar poster och deltagare i transaktioner och tar bort
+tidigare importerade dokument som saknas i Firebase. Rader som inte tillhör
+importen övertas eller raderas inte. En resa som fortfarande refereras av en
+bokning tas inte bort förrän bokningsändringen har importerats. Seriemetadata
+för ett borttaget källdokument markeras och behålls tills avstämning kan avgöra
+att inga ännu ej importerade bokningar refererar till det. Saknade
+referenser och motstridiga ID:n ger loggade fel och omförsök, inte partiell
+import. Skrivningar till bokningar, resor och administration spärras i detta läge.
 
-Detta är ännu **inte en fullständig beta-synkning**: resor och seriemetadata
-importeras inte, och bokningar med sådana referenser kräver att motsvarande
-poster redan finns i testdatabasen. Lyssnaren är begränsad till emulatorn; den
-är inte avsedd för produktionsdata.
+Historiska krockar mellan datum/bil-dokument med en bokning vardera kan lösas
+genom att välja dokumentet med senaste skapandetid. Denna tid behöver inte vara
+bokningens egen skapandetid. Saknade seriekopplingar tas endast bort från
+läskopian för historiska bokningar efter att källsnapshoten bekräftat att serien
+saknas. Fritextdestinationer bevaras. Dagens och framtida bokningar omfattas inte
+av dessa historiska undantag; olösta identitets- och seriekonflikter stoppar importen.
+
+Ogiltiga serier med passerade datum samt ofullständiga resor äldre än ett år
+karantänmärks i loggen och ändras inte i Firebase. Tidigare importerade versioner
+behålls men får inte användas av nya bokningar som refererar till felaktiga
+källdokument. Historiska bokningar kan tappa kopplingen till en ogiltig serie;
+felaktiga reselänkar avvisas. Vid korrigering i källan importeras dokumenten igen.
+
+Detta är ännu **inte en fullständig beta-synkning**. Andra olösta konflikter kan
+stoppa aktuella uppdateringar, och synkhälsa och återhämtning med produktionsdata
+är ännu inte verifierade. Lyssnarna är
+begränsade till emulatorn och inte avsedda för produktionsdata.
 
 För det automatiska integrationstestet, starta en separat Firestore-emulator
 för `demo-carpool` på `127.0.0.1:18573` och använd en migrerad, tom testdatabas

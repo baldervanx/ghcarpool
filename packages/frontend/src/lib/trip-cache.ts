@@ -3,9 +3,8 @@
  *
  * Global localStorage-cache för körloggen (Trip-rader).
  *
- * Trips ändras i praktiken aldrig — en ny rad appendas för varje körning.
- * Därför cachas HELA loggen som en enda post och delta-sync hämtar enbart
- * rader med timestamp > cachedAt sedan förra sessionen.
+ * Den senast hämtade listan visas direkt och stäms av mot backend vid start
+ * och återanslutning, eftersom även äldre resor kan ändras eller raderas.
  *
  * Nyckelformat: "trips:global"
  * Värdeformat:  { trips: TripDto[], cachedAt: ISO8601 }

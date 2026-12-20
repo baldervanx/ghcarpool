@@ -1,22 +1,10 @@
 /**
  * SSE-hook för körloggen (Trips).
  *
- * Trips lämpar sig utmärkt för caching: rader ändras i praktiken aldrig
- * (odo-monoton validering säkerställer detta) och det enda som tillkommer
- * är nya rader. Cachen är därmed permanent och delta-sync hämtar enbart
- * rader med timestamp > cachedAt sedan förra sessionen.
- *
- * Flöde vid appstart:
- *   1. Finns localStorage-cache? → dispatcha direkt till Redux (0 nätverksfördröjning).
- *   2. Delta-sync: GET /trips?since=<cachedAt> → slå ihop med cache → spara tillbaka.
- *   3. Ingen cache: full hämtning (senaste 30 dagar), spara till cache.
- *   4. SSE-stream: varje ny/uppdaterad/raderad trip slår igenom direkt i Redux
- *      och skrivs in i cachen.
- *
- * Delete-händelser invaliderar hela cachen och triggar en full re-fetch,
- * eftersom vi inte kan veta vilka rader som tagits bort ur en cached lista.
+ * Visar cache direkt och hämtar en fullständig aktuell lista vid start och
+ * varje återanslutning. SSE-händelser under hämtningen tillämpas efter svaret.
  */
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import {
   setTripsLoading,
@@ -29,93 +17,82 @@ import { tripsApi, type TripDto } from '@/api/trips';
 import {
   tripCacheRead,
   tripCacheWrite,
-  tripCacheInvalidate,
   mergeTripCache,
 } from '@/lib/trip-cache';
 
 const API_BASE = import.meta.env.VITE_API_URL ?? '/api/v1';
 
+type TripEvent =
+  | { type: 'add' | 'update'; data: TripDto }
+  | { type: 'remove'; data: { id: string } };
+
+function applyEvent(trips: TripDto[], event: TripEvent): TripDto[] {
+  return event.type === 'remove'
+    ? trips.filter(trip => trip.id !== event.data.id)
+    : mergeTripCache(trips, [event.data]);
+}
+
 export function useListenToTrips() {
   const dispatch = useDispatch();
   const uid = useSelector((state: AppStore) => state.auth.user?.uid);
-  const esRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
     if (!uid) return;
 
     let cancelled = false;
+    let stream: EventSource | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    let revision = 0;
+    let pending: { revision: number; events: TripEvent[] } | undefined;
 
-    const load = async () => {
-      const cached = tripCacheRead();
+    const cached = tripCacheRead();
+    if (cached) dispatch(setTrips(cached.trips));
+    else dispatch(setTripsLoading(true));
 
-      if (cached && cached.trips.length > 0) {
-        // --- 1. Visa cachad data direkt (ingen nätverksfördröjning) ---
-        dispatch(setTrips(cached.trips as any));
-
-        // --- 2. Delta-sync: hämta enbart rader sedan förra sessionen ---
-        try {
-          const fresh = await tripsApi.list(cached.cachedAt);
-          if (cancelled) return;
-
-          if (fresh.length > 0) {
-            // Slå ihop med cache (nyare rader vinner)
-            const merged = mergeTripCache(cached.trips, fresh);
-            tripCacheWrite(merged, new Date().toISOString());
-            dispatch(setTrips(merged as any));
-          } else {
-            // Inget nytt — uppdatera bara cachedAt-tidsstämpeln
-            tripCacheWrite(cached.trips, new Date().toISOString());
-          }
-        } catch (err) {
-          console.warn('[trips] delta-sync misslyckades (cache används):', err);
-        }
-      } else {
-        // --- 3. Ingen cache: full hämtning ---
-        dispatch(setTripsLoading(true));
-        try {
-          const trips = await tripsApi.list();
-          if (cancelled) return;
-          tripCacheWrite(trips, new Date().toISOString());
-          dispatch(setTrips(trips as any));
-        } catch (err) {
-          console.error('[trips] initial load misslyckades:', err);
-        } finally {
+    const refresh = async () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = undefined;
+      const request = { revision: ++revision, events: [] as TripEvent[] };
+      pending = request;
+      try {
+        const trips = await tripsApi.list();
+        if (cancelled || pending?.revision !== request.revision) return;
+        const reconciled = request.events.reduce(applyEvent, trips);
+        tripCacheWrite(reconciled, new Date().toISOString());
+        dispatch(setTrips(reconciled));
+      } catch (error) {
+        if (cancelled || pending?.revision !== request.revision) return;
+        console.error('[trips] fullständig avstämning misslyckades:', error);
+        refreshTimer = setTimeout(() => { void refresh(); }, 5000);
+      } finally {
+        if (!cancelled && pending?.revision === request.revision) {
+          pending = undefined;
           dispatch(setTripsLoading(false));
         }
       }
     };
 
-    load();
-
-    // --- 4. SSE-stream för live-uppdateringar ---
     const openStream = () => {
+      if (cancelled) return;
       const url = `${API_BASE}/trips/stream`;
       const es = new EventSource(url, { withCredentials: true });
-      esRef.current = es;
-
-      const t0 = performance.now();
-      let firstEvent = true;
+      stream = es;
+      es.onopen = () => { void refresh(); };
 
       const handle = (type: 'add' | 'update' | 'remove') => (e: MessageEvent) => {
-        if (firstEvent) {
-          firstEvent = false;
-          console.log(`[perf] trips first SSE event in ${Math.round(performance.now() - t0)}ms`);
-        }
-        const data = JSON.parse(e.data) as TripDto & { id: string };
-
-        if (type === 'remove') {
-          // Ta bort ur Redux
-          dispatch(removeTrip(data));
-          // Invalidera hela cachen — full re-fetch nästa session
-          tripCacheInvalidate();
+        if (cancelled || stream !== es) return;
+        const event: TripEvent = type === 'remove'
+          ? { type, data: JSON.parse(e.data) as { id: string } }
+          : { type, data: JSON.parse(e.data) as TripDto };
+        pending?.events.push(event);
+        if (event.type === 'remove') {
+          dispatch(removeTrip(event.data));
         } else {
-          // Lägg till / uppdatera i Redux
-          dispatch(addOrUpdateTrip(data as any));
-          // Skriv in i cache (mergeTripCache hanterar insert + replace)
-          const existing = tripCacheRead()?.trips ?? [];
-          const merged = mergeTripCache(existing, [data as TripDto]);
-          tripCacheWrite(merged, new Date().toISOString());
+          dispatch(addOrUpdateTrip(event.data));
         }
+        const existing = tripCacheRead();
+        if (existing) tripCacheWrite(applyEvent(existing.trips, event), new Date().toISOString());
       };
 
       es.addEventListener('add',    handle('add'));
@@ -123,18 +100,26 @@ export function useListenToTrips() {
       es.addEventListener('remove', handle('remove'));
 
       es.onerror = (err) => {
+        if (cancelled || stream !== es) return;
         console.error('[trips] SSE error', err);
         es.close();
-        setTimeout(openStream, 5000);
+        stream = undefined;
+        pending = undefined;
+        if (refreshTimer) clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+        dispatch(setTripsLoading(false));
+        reconnectTimer = setTimeout(openStream, 5000);
       };
     };
 
+    void refresh();
     openStream();
 
     return () => {
       cancelled = true;
-      esRef.current?.close();
-      esRef.current = null;
+      stream?.close();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (refreshTimer) clearTimeout(refreshTimer);
     };
   }, [uid, dispatch]);
 }

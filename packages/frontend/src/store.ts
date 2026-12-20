@@ -517,7 +517,7 @@ const bookingSlice = createSlice({
                 state.bookingsByDate[action.payload.date].push(action.payload);
             }
         },
-        removeBooking: (state, action: PayloadAction<DateCarBooking>) => {
+        removeBooking: (state, action: PayloadAction<Pick<DateCarBooking, 'id' | 'date'>>) => {
             state.bookings = state.bookings.filter(b => b.id !== action.payload.id);
             // Update the lookup map
             if (state.bookingsByDate[action.payload.date]) {

@@ -322,6 +322,7 @@ router.post('/', async (req: Request, res: Response) => {
             endTime,
             distance,
             destinationId: resolvedDestinationId,
+            destinationText: null,
             comment: emptyToNull(comment),
             recurrenceId: resolvedRecurrenceId,
             users: { create: userIds.map(uid => ({ userId: uid })) },

@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { initializeApp, deleteApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import prisma from '../db/prisma';
-import { listenToBookingChanges } from '../fb-sync/booking-listener';
+import { listenToBookingChanges, listenToRecurrenceChanges, listenToTripChanges } from '../fb-sync/booking-listener';
 import { assertBookingTestDatabase } from './booking-test-database';
+import { addCalendarDays, localClock } from '../domain/time';
 
 const enabled = process.env.FIREBASE_SYNC_EMULATOR_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -13,11 +14,17 @@ enabled('Firestore to PostgreSQL integration', () => {
   const userId = `${prefix}-user`;
   const carId = `${prefix}-car`;
   const parentId = `${prefix}-parent`;
+  const secondParentId = `${prefix}-second-parent`;
   const bookingId = `${prefix}-booking`;
+  const tripId = `${prefix}-trip`;
+  const recurrenceId = `${prefix}-recurrence`;
   let firebase: ReturnType<typeof initializeApp> | undefined;
   let firestore: ReturnType<typeof getFirestore> | undefined;
   let stop: (() => void) | undefined;
+  let stopTrips: (() => void) | undefined;
+  let stopRecurrences: (() => void) | undefined;
   let safeDatabase = false;
+  const dependencies = {};
 
   const waitUntil = async (condition: () => Promise<boolean>) => {
     for (let attempt = 0; attempt < 150; attempt++) {
@@ -28,8 +35,8 @@ enabled('Firestore to PostgreSQL integration', () => {
   };
 
   beforeAll(async () => {
-    if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:18573') {
-      throw new Error('Integration test requires the local Firestore emulator on port 18573');
+    if (!['127.0.0.1:18573', '127.0.0.1:18574'].includes(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
+      throw new Error('Integration test requires the local Firestore emulator on port 18573 or 18574');
     }
     await assertBookingTestDatabase();
     const database = decodeURIComponent(new URL(process.env.DATABASE_URL!).pathname.slice(1));
@@ -45,22 +52,37 @@ enabled('Firestore to PostgreSQL integration', () => {
       const health = await fetch('http://127.0.0.1:38308/health');
       if (!health.ok) throw new Error('Isolated sync backend is not healthy');
     } else {
-      stop = listenToBookingChanges(firestore, projectId);
+      stop = listenToBookingChanges(firestore, projectId, dependencies);
+      stopTrips = listenToTripChanges(firestore, projectId, dependencies);
+      stopRecurrences = listenToRecurrenceChanges(firestore, projectId, dependencies);
     }
   });
 
   afterAll(async () => {
     stop?.();
+    stopTrips?.();
+    stopRecurrences?.();
     if (firestore) await firestore.collection('date-car-bookings').doc(parentId).delete();
+    if (firestore) await firestore.collection('date-car-bookings').doc(secondParentId).delete();
+    if (firestore) await firestore.collection('trips').doc(tripId).delete();
+    if (firestore) await firestore.collection('recurrence').doc(recurrenceId).delete();
     if (safeDatabase) {
       await prisma.firebaseSyncBookingDocument.deleteMany({ where: { projectId, id: parentId } });
       await prisma.dateCarBooking.deleteMany({ where: { id: parentId } });
+      await prisma.firebaseSyncBookingDocument.deleteMany({ where: { projectId, id: secondParentId } });
+      await prisma.dateCarBooking.deleteMany({ where: { id: secondParentId } });
+      await prisma.firebaseSyncTripDocument.deleteMany({ where: { projectId, id: tripId } });
+      await prisma.trip.deleteMany({ where: { id: tripId } });
+      await prisma.firebaseSyncRecurrenceDocument.deleteMany({ where: { projectId, id: recurrenceId } });
+      await prisma.recurrence.deleteMany({ where: { id: recurrenceId } });
       await prisma.car.deleteMany({ where: { id: carId } });
       await prisma.user.deleteMany({ where: { id: userId } });
     }
     if (firebase) await deleteApp(firebase);
     await prisma.$disconnect();
   });
+
+  afterEach(() => jest.restoreAllMocks());
 
   it('imports real Firestore additions, edits and removals', async () => {
     if (!firestore) throw new Error('Firestore emulator is not initialized');
@@ -80,7 +102,137 @@ enabled('Firestore to PostgreSQL integration', () => {
     await waitUntil(async () => !await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));
   }, 30000);
 
+  it('reconciles series and booking changes received in either order', async () => {
+    if (!firestore) throw new Error('Firestore emulator is not initialized');
+    const errors = jest.spyOn(console, 'error');
+    const recurrence = firestore.collection('recurrence').doc(recurrenceId);
+    const parent = firestore.collection('date-car-bookings').doc(parentId);
+    await parent.set({
+      date: '2031-02-03', car: firestore.collection('cars').doc(carId),
+      bookings: [{
+        id: bookingId, startTime: 480, endTime: 540, recurrenceId,
+        byUser: firestore.collection('users').doc(userId),
+      }],
+    });
+    if (process.env.FIREBASE_SYNC_SERVER_INTEGRATION !== 'true') {
+      await waitUntil(async () => errors.mock.calls.some(([, details]) => details?.code === 'MISSING_RECURRENCE'));
+    }
+    expect(await prisma.booking.findUnique({ where: { id: bookingId } })).toBeNull();
+    await recurrence.set({
+      isMultiDay: false, recurringStartDate: '2031-02-03', recurringEndDate: '2031-02-10',
+      recurringDays: [0], createdAt: new Date('2031-01-01T10:00:00Z'),
+    });
+    await waitUntil(async () => (await prisma.booking.findUnique({ where: { id: bookingId } }))?.recurrenceId === recurrenceId);
+    await recurrence.update({ recurringEndDate: '2031-02-17' });
+    await waitUntil(async () => (await prisma.recurrence.findUnique({ where: { id: recurrenceId } }))?.recurringEndDate === '2031-02-17');
+    await recurrence.delete();
+    await waitUntil(async () => (await prisma.firebaseSyncRecurrenceDocument.findUnique({
+      where: { projectId_id: { projectId, id: recurrenceId } },
+    }))?.sourcePresent === false);
+    expect(await prisma.recurrence.findUnique({ where: { id: recurrenceId } })).not.toBeNull();
+    await parent.delete();
+    await waitUntil(async () => !await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));
+    expect(await prisma.recurrence.findUnique({ where: { id: recurrenceId } })).not.toBeNull();
+  }, 30000);
+
+  it('reconciles booking and trip changes received in either order', async () => {
+    if (!firestore) throw new Error('Firestore emulator is not initialized');
+    const errors = jest.spyOn(console, 'error');
+    const trip = firestore.collection('trips').doc(tripId);
+    const parent = firestore.collection('date-car-bookings').doc(parentId);
+    await parent.set({
+      date: '2031-02-03', car: firestore.collection('cars').doc(carId),
+      bookings: [{
+        id: bookingId, startTime: 480, endTime: 540, logged: trip,
+        byUser: firestore.collection('users').doc(userId),
+      }],
+    });
+    if (process.env.FIREBASE_SYNC_SERVER_INTEGRATION !== 'true') {
+      await waitUntil(async () => errors.mock.calls.some(([, details]) => details?.code === 'MISSING_TRIP'));
+    }
+    expect(await prisma.booking.findUnique({ where: { id: bookingId } })).toBeNull();
+    await trip.set({
+      car: firestore.collection('cars').doc(carId),
+      byUser: firestore.collection('users').doc(userId),
+      users: [firestore.collection('users').doc(userId)],
+      odo: 100, distance: 25, cost: 50, timestamp: new Date('2031-02-03T10:00:00Z'),
+    });
+    await waitUntil(async () => !!await prisma.trip.findUnique({ where: { id: tripId } }));
+    await waitUntil(async () => (await prisma.booking.findUnique({ where: { id: bookingId } }))?.logged === tripId);
+    await trip.update({ odo: 120 });
+    await waitUntil(async () => (await prisma.trip.findUnique({ where: { id: tripId } }))?.odo === 120);
+    await trip.delete();
+    if (process.env.FIREBASE_SYNC_SERVER_INTEGRATION !== 'true') {
+      await waitUntil(async () => errors.mock.calls.some(([, details]) => details?.code === 'TRIP_STILL_REFERENCED'));
+    }
+    await parent.delete();
+    await waitUntil(async () => !await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));
+    await waitUntil(async () => !await prisma.trip.findUnique({ where: { id: tripId } }));
+  }, 30000);
+
   const standalone = process.env.FIREBASE_SYNC_SERVER_INTEGRATION === 'true' ? it.skip : it;
+  standalone('quarantines old malformed dependencies and reconciles them when repaired', async () => {
+    if (!firestore) throw new Error('Firestore emulator is not initialized');
+    const date = addCalendarDays(localClock().date, -10);
+    const earlier = addCalendarDays(localClock().date, -20);
+    const oldTripDate = addCalendarDays(localClock().date, -730);
+    const recurrence = firestore.collection('recurrence').doc(recurrenceId);
+    const trip = firestore.collection('trips').doc(tripId);
+    const parent = firestore.collection('date-car-bookings').doc(parentId);
+    await recurrence.set({
+      isMultiDay: false, recurringStartDate: date, recurringEndDate: earlier, recurringDays: [0],
+    });
+    await trip.set({ car: firestore.collection('cars').doc(carId), timestamp: new Date(`${oldTripDate}T12:00:00Z`) });
+    await parent.set({
+      date, car: firestore.collection('cars').doc(carId),
+      bookings: [{ id: bookingId, startTime: 480, endTime: 540,
+        byUser: firestore.collection('users').doc(userId), recurrenceId, destination: 'Egen plats' }],
+    });
+    await waitUntil(async () => !!await prisma.booking.findUnique({ where: { id: bookingId } }));
+    let imported = await prisma.booking.findUniqueOrThrow({ where: { id: bookingId } });
+    expect(imported.recurrenceId).toBeNull();
+    expect(imported.destinationText).toBe('Egen plats');
+    expect(await prisma.trip.findUnique({ where: { id: tripId } })).toBeNull();
+
+    await recurrence.set({
+      isMultiDay: false, recurringStartDate: earlier, recurringEndDate: date, recurringDays: [0],
+    });
+    await waitUntil(async () => (await prisma.booking.findUnique({ where: { id: bookingId } }))?.recurrenceId === recurrenceId);
+    await trip.set({
+      car: firestore.collection('cars').doc(carId), byUser: firestore.collection('users').doc(userId),
+      odo: 100, distance: 25, cost: 50, timestamp: new Date(`${oldTripDate}T12:00:00Z`),
+    });
+    await waitUntil(async () => !!await prisma.trip.findUnique({ where: { id: tripId } }));
+    imported = await prisma.booking.findUniqueOrThrow({ where: { id: bookingId } });
+    expect(imported.destinationText).toBe('Egen plats');
+    await parent.delete();
+    await waitUntil(async () => !await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));
+    await recurrence.delete();
+    await trip.delete();
+    await waitUntil(async () => !await prisma.trip.findUnique({ where: { id: tripId } }));
+  }, 30000);
+
+  standalone('selects the later-created Firestore document for a historical overlap', async () => {
+    if (!firestore) throw new Error('Firestore emulator is not initialized');
+    const first = firestore.collection('date-car-bookings').doc(parentId);
+    const second = firestore.collection('date-car-bookings').doc(secondParentId);
+    const date = addCalendarDays(localClock().date, -3);
+    const booking = {
+      id: bookingId, startTime: 480, endTime: 540,
+      byUser: firestore.collection('users').doc(userId),
+    };
+    const fields = { date, car: firestore.collection('cars').doc(carId) };
+    await first.set({ ...fields, bookings: [booking] });
+    await waitUntil(async () => !!await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));
+    await second.set({ ...fields, bookings: [{ ...booking, id: `${prefix}-newer-booking` }] });
+    await waitUntil(async () => !!await prisma.dateCarBooking.findUnique({ where: { id: secondParentId } }));
+    expect(await prisma.dateCarBooking.findUnique({ where: { id: parentId } })).toBeNull();
+    await second.delete();
+    await waitUntil(async () => !!await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));
+    await first.delete();
+    await waitUntil(async () => !await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));
+  }, 30000);
+
   standalone('reconciles an offline deletion on listener restart', async () => {
     if (!firestore || !stop) throw new Error('Standalone listener is not initialized');
     const doc = firestore.collection('date-car-bookings').doc(parentId);
@@ -96,7 +248,7 @@ enabled('Firestore to PostgreSQL integration', () => {
     stop();
     stop = undefined;
     await doc.delete();
-    stop = listenToBookingChanges(firestore, projectId);
+    stop = listenToBookingChanges(firestore, projectId, dependencies);
     await waitUntil(async () => !await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));
   }, 30000);
 });

@@ -1,51 +1,26 @@
 /**
- * SSE-hook som ersätter use-listen-to-bookings.js (Firestore onSnapshot).
- *
- * Öppnar en SSE-anslutning mot /api/v1/bookings/stream och dispatchhar
- * exakt samma Redux-actions som den gamla Firestore-lyssnaren.
- *
- * Initialladdning:
- *   - Innevarande månad + 3 månader framåt (startOfMonth → endOfMonth+3)
- *   - Om localStorage-cache finns för berörda månader: visa dem direkt,
- *     gör sedan ett delta-sync (?since=<senaste cachedAt>) för att hämta
- *     ändringar sedan förra sessionen.
+ * Visar cachade bokningar direkt och stämmer av alla laddade månader mot
+ * backend vid start och återanslutning.
  */
-import { useEffect, useRef } from 'react';
-import { useDispatch, useSelector } from 'react-redux';
+import { useEffect } from 'react';
+import { useDispatch, useSelector, useStore } from 'react-redux';
 import {
-  format,
-  startOfMonth,
-  endOfMonth,
-  addDays,
-  addMonths,
-  isBefore,
-  parseISO,
+  format, startOfMonth, endOfMonth, addDays, addMonths, isBefore, parseISO,
 } from 'date-fns';
 import {
-  setBookingsLoading,
-  setBookingsRange,
-  addMultipleBookings,
-  addOrUpdateBooking,
-  removeBooking,
-  setBookings,
-  markMonthsLoaded,
-  syncCatalogVersions,
+  setBookingsLoading, setBookingsRange, addOrUpdateBooking, removeBooking,
+  replaceBookingsForMonth, setBookings, markMonthsLoaded, syncCatalogVersions,
 } from '@/store';
-import type { AppStore, DateCarBooking } from '@/store';
+import type { AppDispatch, AppStore, DateCarBooking } from '@/store';
 import { bookingsApi } from '@/api/bookings';
+import { bookingCacheRead, bookingCacheWrite, bookingCacheMonthKey } from '@/lib/booking-cache';
 import {
-  bookingCacheRead,
-  bookingCacheWrite,
-  bookingCacheMonthKey,
-  isMonthLocked,
-} from '@/lib/booking-cache';
+  applyBookingEvent, beginBookingSnapshot, cancelBookingSnapshot, finishBookingSnapshot,
+  recordBookingEvent, type BookingEvent,
+} from './booking-snapshot';
 
 const API_BASE = import.meta.env.VITE_API_URL ?? '/api/v1';
 
-/**
- * Bokningsfönster vid start: från början av månaden som innehåller "för 14 dagar sedan"
- * (så att markerade månader är fullt hämtade) till slutet av innevarande månad + 3.
- */
 function defaultDateRange() {
   const now = new Date();
   return {
@@ -54,7 +29,6 @@ function defaultDateRange() {
   };
 }
 
-/** Räkna ut alla "yyyy-MM"-nycklar som spänner startDate–endDate */
 function monthKeysInRange(startDate: string, endDate: string): string[] {
   const keys: string[] = [];
   let cursor = startOfMonth(parseISO(startDate));
@@ -66,147 +40,126 @@ function monthKeysInRange(startDate: string, endDate: string): string[] {
   return keys;
 }
 
+function contiguousRanges(months: string[]): { start: string; end: string }[] {
+  const groups: string[][] = [];
+  for (const month of months) {
+    const group = groups[groups.length - 1];
+    const previous = group?.[group.length - 1];
+    const next = previous && format(addMonths(parseISO(`${previous}-01`), 1), 'yyyy-MM');
+    if (group && next === month) group.push(month);
+    else groups.push([month]);
+  }
+  return groups.map(group => ({
+    start: format(startOfMonth(parseISO(`${group[0]}-01`)), 'yyyy-MM-dd'),
+    end: format(endOfMonth(parseISO(`${group[group.length - 1]}-01`)), 'yyyy-MM-dd'),
+  }));
+}
+
 export function useListenToBookings() {
-  const dispatch = useDispatch();
+  const dispatch = useDispatch<AppDispatch>();
+  const store = useStore<AppStore>();
   const uid = useSelector((state: AppStore) => state.auth.user?.uid);
-  const esRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
     if (!uid) return;
 
+    let cancelled = false;
+    let stream: EventSource | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    let generation = 0;
+    const pending = new Set<ReturnType<typeof beginBookingSnapshot>>();
     const { startDate, endDate } = defaultDateRange();
+    const defaultMonths = monthKeysInRange(startDate, endDate);
+    const observedMonths = new Set(store.getState().booking.bookings.map(booking => booking.date.slice(0, 7)));
     dispatch(setBookingsRange({ startDate, endDate }));
 
-    const monthKeys = monthKeysInRange(startDate, endDate);
+    const cached = defaultMonths.flatMap(month => bookingCacheRead(month)?.bookings ?? []);
+    if (cached.length) dispatch(setBookings(cached));
+    else dispatch(setBookingsLoading(true));
 
-    // --- 1. Ladda från localStorage-cache direkt ---
-    const allCached: DateCarBooking[] = [];
-    let oldestCachedAt: string | null = null;
-
-    for (const key of monthKeys) {
-      const entry = bookingCacheRead(key);
-      if (entry) {
-        allCached.push(...entry.bookings);
-        if (!oldestCachedAt || entry.cachedAt < oldestCachedAt) {
-          oldestCachedAt = entry.cachedAt;
+    const refresh = async () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = undefined;
+      const current = ++generation;
+      for (const previous of pending) cancelBookingSnapshot(previous);
+      pending.clear();
+      const months = [...new Set([
+        ...defaultMonths, ...store.getState().booking.loadedMonths, ...observedMonths,
+      ])].sort();
+      const snapshot = beginBookingSnapshot(months);
+      pending.add(snapshot);
+      try {
+        const responses = await Promise.all(contiguousRanges(months)
+          .map(({ start, end }) => bookingsApi.list(start, end)));
+        if (cancelled || current !== generation) {
+          cancelBookingSnapshot(snapshot);
+          return;
         }
+        dispatch(syncCatalogVersions(responses[responses.length - 1].catalogVersions));
+        const results = finishBookingSnapshot(snapshot, responses.flatMap(res => res.bookings));
+        for (const result of results) {
+          dispatch(replaceBookingsForMonth(result));
+          bookingCacheWrite(result.month, result.bookings, new Date().toISOString());
+        }
+        dispatch(markMonthsLoaded(results.map(result => result.month)));
+      } catch (error) {
+        cancelBookingSnapshot(snapshot);
+        if (cancelled || current !== generation) return;
+        console.error('[bookings] fullständig avstämning misslyckades:', error);
+        refreshTimer = setTimeout(() => { void refresh(); }, 5000);
+      } finally {
+        pending.delete(snapshot);
+        if (!cancelled && current === generation) dispatch(setBookingsLoading(false));
       }
-    }
+    };
 
-    if (allCached.length > 0) {
-      // Visa cachad data direkt — UI renderas utan nätverksrundtur
-      dispatch(setBookings(allCached));
-      dispatch(markMonthsLoaded(monthKeys));
-    } else {
-      dispatch(setBookingsLoading(true));
-    }
-
-    // --- 2. Hämta från backend ---
-    // Om vi har cache: delta-sync med ?since= (hämtar bara ändrade rader)
-    // Annars: fullständig hämtning av hela fönstret
-    const fetchPromise = oldestCachedAt
-      ? bookingsApi.list(startDate, endDate, oldestCachedAt)
-      : bookingsApi.list(startDate, endDate);
-
-    fetchPromise
-      .then((res) => {
-        dispatch(syncCatalogVersions(res.catalogVersions));
-        if (oldestCachedAt) {
-          // Delta: slå ihop med vad vi redan har
-          dispatch(addMultipleBookings(res.bookings));
-        } else {
-          dispatch(setBookings(res.bookings));
-        }
-        dispatch(markMonthsLoaded(monthKeys));
-
-        // Spara/uppdatera cache per månad — ej låsta månader cachas med ny tidsstämpel
-        const now = new Date().toISOString();
-        for (const key of monthKeys) {
-          const isLocked = isMonthLocked(key);
-
-          if (!isLocked) {
-            // Framtida/innevarande: uppdatera alltid cache
-            const monthBookings = res.bookings.filter(b =>
-              b.date.startsWith(key)
-            );
-            // Slå ihop med befintlig cache (delta-sync ersätter bara ändrade)
-            const existing = bookingCacheRead(key)?.bookings ?? [];
-            const merged = mergeBookings(existing, monthBookings);
-            bookingCacheWrite(key, merged, now);
-          } else {
-            // Låst månad: cachas permanent om vi fick data från backend
-            const cached = bookingCacheRead(key);
-            if (!cached) {
-              const monthBookings = res.bookings.filter(b =>
-                b.date.startsWith(key)
-              );
-              bookingCacheWrite(key, monthBookings, now);
-            }
-          }
-        }
-      })
-      .catch((err) => {
-        console.error('[bookings] initial load failed:', err);
-      })
-      .finally(() => {
-        dispatch(setBookingsLoading(false));
-      });
-
-    // --- 3. SSE stream för live-uppdateringar ---
     const openStream = () => {
-      const url = `${API_BASE}/bookings/stream`;
-      const es = new EventSource(url, { withCredentials: true });
-      esRef.current = es;
+      if (cancelled) return;
+      const es = new EventSource(`${API_BASE}/bookings/stream`, { withCredentials: true });
+      stream = es;
+      es.onopen = () => { void refresh(); };
 
-      const t0 = performance.now();
-      let firstEvent = true;
-
-      const handleEvent = (type: 'add' | 'update' | 'remove') => (e: MessageEvent) => {
-        if (firstEvent) {
-          firstEvent = false;
-          console.log(`[perf] bookings first SSE event in ${Math.round(performance.now() - t0)}ms`);
-        }
-        const data = JSON.parse(e.data) as DateCarBooking;
-
-        // Uppdatera localStorage-cache för den berörda månaden
-        if (type !== 'remove') {
-          const monthKey = bookingCacheMonthKey(data.date);
-          const existing = bookingCacheRead(monthKey)?.bookings ?? [];
-          const updated = mergeBookings(existing, [data]);
-          bookingCacheWrite(monthKey, updated, new Date().toISOString());
-        }
-
-        switch (type) {
-          case 'add':    dispatch(addOrUpdateBooking(data)); break;
-          case 'update': dispatch(addOrUpdateBooking(data)); break;
-          case 'remove': dispatch(removeBooking(data));      break;
-        }
+      const handle = (type: 'add' | 'update' | 'remove') => (message: MessageEvent) => {
+        if (cancelled || stream !== es) return;
+        const event: BookingEvent = type === 'remove'
+          ? { type, data: JSON.parse(message.data) as { id: string; date: string } }
+          : { type, data: JSON.parse(message.data) as DateCarBooking };
+        observedMonths.add(bookingCacheMonthKey(event.data.date));
+        recordBookingEvent(event);
+        if (event.type === 'remove') dispatch(removeBooking(event.data));
+        else dispatch(addOrUpdateBooking(event.data));
+        const month = bookingCacheMonthKey(event.data.date);
+        const existing = bookingCacheRead(month);
+        if (existing) bookingCacheWrite(month, applyBookingEvent(existing.bookings, event), new Date().toISOString());
       };
 
-      es.addEventListener('add',    handleEvent('add'));
-      es.addEventListener('update', handleEvent('update'));
-      es.addEventListener('remove', handleEvent('remove'));
-
-      es.onerror = (err) => {
-        console.error('[bookings] SSE error', err);
+      es.addEventListener('add', handle('add'));
+      es.addEventListener('update', handle('update'));
+      es.addEventListener('remove', handle('remove'));
+      es.onerror = error => {
+        if (cancelled || stream !== es) return;
+        console.error('[bookings] SSE error', error);
         es.close();
-        setTimeout(openStream, 5000);
+        stream = undefined;
+        generation++;
+        for (const snapshot of pending) cancelBookingSnapshot(snapshot);
+        pending.clear();
+        if (refreshTimer) clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+        dispatch(setBookingsLoading(false));
+        reconnectTimer = setTimeout(openStream, 5000);
       };
     };
 
+    void refresh();
     openStream();
-
     return () => {
-      esRef.current?.close();
-      esRef.current = null;
+      cancelled = true;
+      stream?.close();
+      for (const snapshot of pending) cancelBookingSnapshot(snapshot);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (refreshTimer) clearTimeout(refreshTimer);
     };
-  }, [uid, dispatch]);
-}
-
-/** Slå ihop två arrays av DateCarBooking — nyare (incoming) vinner vid kollision på id */
-function mergeBookings(existing: DateCarBooking[], incoming: DateCarBooking[]): DateCarBooking[] {
-  const map = new Map<string, DateCarBooking>();
-  for (const b of existing) map.set(b.id, b);
-  for (const b of incoming) map.set(b.id, b);
-  return Array.from(map.values());
+  }, [uid, dispatch, store]);
 }

@@ -18,6 +18,7 @@ import {useNavigate} from "react-router-dom";
 import type {AppStore, Booking, Car} from '@/store';
 import { db } from '@/db/firebase';
 import { doc, getDoc } from 'firebase/firestore';
+import { BookingDiagnosticsPanel } from '@/components/booking-diagnostics-panel';
 
 interface BookingCar extends Booking {
   car: Car;
@@ -385,6 +386,7 @@ export const HomePage = () => {
         )}
 
         <HelpDialog />
+        <BookingDiagnosticsPanel />
       </div>
     </div>
   );

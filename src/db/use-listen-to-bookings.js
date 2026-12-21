@@ -16,6 +16,7 @@ import {
   removeBooking, addMultipleBookings
 } from '../store';
 import {addDays, format, startOfDay} from "date-fns";
+import {recordBookingDiagnostic, recordBookingDiagnosticError} from '@/lib/booking-diagnostics';
 
 const convertBooking = (doc) => {
   const data = doc.data();
@@ -43,6 +44,9 @@ export function useListenToBookings() {
   const firstSnapshotLoggedRef = useRef(false);
 
   const handleSnapshot = useCallback((snapshot) => {
+    recordBookingDiagnostic(
+      `Bokningslyssnare: snapshot mottagen (dokument=${snapshot.size}, cache=${snapshot.metadata.fromCache}, väntande skrivningar=${snapshot.metadata.hasPendingWrites})`
+    );
     if (!firstSnapshotLoggedRef.current) {
       firstSnapshotLoggedRef.current = true;
       const elapsed = Math.round(performance.now() - subscribeStartRef.current);
@@ -82,6 +86,9 @@ export function useListenToBookings() {
     if (removedBookings.length > 0) {
       removedBookings.forEach(booking => dispatch(removeBooking(booking)));
     }
+    recordBookingDiagnostic(
+      `Bokningslyssnare: tillstånd uppdaterat (tillagda=${addedBookings.length}, ändrade=${modifiedBookings.length}, borttagna=${removedBookings.length})`
+    );
   }, [dispatch]);
 
   useEffect(() => {
@@ -119,6 +126,7 @@ export function useListenToBookings() {
       q,
       handleSnapshot,
       (error) => {
+        recordBookingDiagnosticError('Bokningslyssnare: fel', error);
         console.error('Error fetching bookings:', error);
         dispatch(setBookingsLoading(false));
       }

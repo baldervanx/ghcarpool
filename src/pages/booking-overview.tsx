@@ -34,6 +34,7 @@ import {cn, useAccessibleCn} from "@/lib/utils";
 import {useSelector} from "react-redux";
 import BookingCell, {CarDate} from "@/components/booking-cell"
 import type {AppStore, Booking} from '@/store';
+import {recordBookingDiagnostic} from '@/lib/booking-diagnostics';
 
 const BookingOverview = () => {
   const navigate = useNavigate();
@@ -49,6 +50,10 @@ const BookingOverview = () => {
     pageIndex: 1, // 1 = nuvarande månad (0 = föregående månad)
     pageSize: 1, // 1 månad per sida
   });
+
+  useEffect(() => {
+    recordBookingDiagnostic(`Bokningsöversikt: React har uppdaterat vyn (laddar=${loading}, bokningsdagar=${bookings.length})`);
+  }, [bookings, loading]);
 
   // Bestäm den aktuella månaden baserat på sidnumret
   const currentMonth = useMemo(() =>

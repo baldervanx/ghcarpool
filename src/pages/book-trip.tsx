@@ -6,6 +6,7 @@ import {
   doc,
   DocumentData,
   DocumentReference,
+  DocumentSnapshot,
   getDoc,
   runTransaction,
   serverTimestamp,
@@ -27,7 +28,42 @@ import {Info, OctagonAlert, TriangleAlert} from 'lucide-react';
 import ConfirmationDialog from '@/components/confirmation-dialog';
 import {TimeSelector} from "@/components/time-selector";
 import {DestinationSelector} from "@/components/destination-selector";
+import { startBookingTrace, type BookingTrace } from '@/lib/booking-diagnostics';
 
+async function runBookingTransaction<T>(trace: BookingTrace, callback: (transaction: Transaction) => Promise<T>): Promise<T> {
+  trace.log('Transaktion startar');
+  let attempt = 0;
+  try {
+    const result = await runTransaction(db, async transaction => {
+      trace.log(`Försök ${++attempt}: transaktionsfunktion startar`);
+      const value = await callback(transaction);
+      trace.log(`Försök ${attempt}: transaktionsfunktion klar, väntar på Firestore`);
+      return value;
+    });
+    trace.log('Transaktion bekräftad');
+    return result;
+  } catch (error) {
+    trace.error('Transaktion misslyckades', error);
+    throw error;
+  }
+}
+
+async function readBookingDocument<AppModel, DbModel extends DocumentData>(
+  transaction: Transaction,
+  ref: DocumentReference<AppModel, DbModel>,
+  trace: BookingTrace,
+  label: string,
+): Promise<DocumentSnapshot<AppModel, DbModel>> {
+  trace.log(`${label}: läsning startar`);
+  try {
+    const result = await transaction.get(ref);
+    trace.log(`${label}: läsning klar`);
+    return result;
+  } catch (error) {
+    trace.error(`${label}: läsning misslyckades`, error);
+    throw error;
+  }
+}
 
 const BookTrip = () => {
   const navigate = useNavigate();
@@ -245,9 +281,9 @@ const BookTrip = () => {
     return index >= 0 ? index : 6;
   };
 
-  const createOrUpdateBookings = async () => {
+  const createOrUpdateBookings = async (trace: BookingTrace) => {
     if (!isRecurring && !isMultiDay) {
-      return await createSingleBooking(bookingStartTime, bookingEndTime, distance);
+      return await createSingleBooking(bookingStartTime, bookingEndTime, distance, trace);
     }
 
     try {
@@ -295,11 +331,11 @@ const BookTrip = () => {
         }
       }
 
-      return await runTransaction(db, async (transaction) => {
+      return await runBookingTransaction(trace, async (transaction) => {
         // Check all dates for conflicts within the transaction
         for (const validation of bookingValidations) {
           if (validation.docRef) {
-            const dateBookingsDoc = await transaction.get<DateCarBooking, DocumentReference>(validation.docRef);
+            const dateBookingsDoc = await readBookingDocument<DateCarBooking, DocumentData>(transaction, validation.docRef, trace, 'Bokningsdag');
             if (dateBookingsDoc.exists()) {
               const bookingsFromDb = dateBookingsDoc.data().bookings;
               validation.bookings = bookingsFromDb;
@@ -316,7 +352,7 @@ const BookTrip = () => {
         // IMPORTANT: Perform all reads before any writes in this transaction
         let allRecurrenceBookings = [] as DateCarBooking[];
         if (recurrenceId) {
-          allRecurrenceBookings = await getAllRecurrenceBookings(transaction);
+          allRecurrenceBookings = await getAllRecurrenceBookings(transaction, trace);
         }
 
         // Create or update the recurrence document (writes begin after all reads completed)
@@ -409,7 +445,7 @@ const BookTrip = () => {
     };
   };
 
-  const createSingleBooking = async (startTime: string, endTime: string, dist: string) => {
+  const createSingleBooking = async (startTime: string, endTime: string, dist: string, trace: BookingTrace) => {
     // If the car or date has changed in editing mode we need to do things a little differently
     // otherwise it will leave the old booking and create the new one with the same id.
     let movingBooking = storedDateCarBooking &&
@@ -423,10 +459,10 @@ const BookTrip = () => {
     }
 
     try {
-      return await runTransaction(db, async (transaction) => {
+      return await runBookingTransaction(trace, async (transaction) => {
         // Fetching these docs within the transaction, to both read and update within the transaction.
-        const targetDateBookingsDoc = targetDateBooking ? await transaction.get(doc(db, 'date-car-bookings', targetDateBooking.id)) : undefined;
-        let sourceDateBookingsDoc = (movingBooking || bookingToSwap) ? await transaction.get(doc(db, 'date-car-bookings', sourceDateBooking.id)) : undefined;
+        const targetDateBookingsDoc = targetDateBooking ? await readBookingDocument(transaction, doc(db, 'date-car-bookings', targetDateBooking.id), trace, 'Måldag') : undefined;
+        let sourceDateBookingsDoc = (movingBooking || bookingToSwap) ? await readBookingDocument(transaction, doc(db, 'date-car-bookings', sourceDateBooking.id), trace, 'Ursprungsdag') : undefined;
 
         const newBooking = {
           id: existingBooking || doc(collection(db, 'date-car-bookings')).id,
@@ -533,7 +569,7 @@ const BookTrip = () => {
     );
   }
 
-  const getRecurrenceBookings = async (transaction: Transaction): Promise<DateCarBooking[]> => {
+  const getRecurrenceBookings = async (transaction: Transaction, trace: BookingTrace): Promise<DateCarBooking[]> => {
     const relevantBookingIds = bookings
         .filter(b =>
             b.car.id === selectedCar &&
@@ -549,7 +585,7 @@ const BookTrip = () => {
 
     for (const bookingId of relevantBookingIds) {
       const bookingDocRef = doc(bookingsRef, bookingId);
-      const bookingSnapshot = await transaction.get(bookingDocRef);
+      const bookingSnapshot = await readBookingDocument(transaction, bookingDocRef, trace, 'Seriedag');
 
       if (bookingSnapshot.exists()) {
         fetchedBookings.push({
@@ -561,7 +597,7 @@ const BookTrip = () => {
     return fetchedBookings;
   }
 
-  const getAllRecurrenceBookings = async (transaction: Transaction): Promise<DateCarBooking[]> => {
+  const getAllRecurrenceBookings = async (transaction: Transaction, trace: BookingTrace): Promise<DateCarBooking[]> => {
     const relevantBookingIds = bookings
         .filter(b =>
             b.car.id === selectedCar &&
@@ -577,7 +613,7 @@ const BookTrip = () => {
 
     for (const bookingId of relevantBookingIds) {
       const bookingDocRef = doc(bookingsRef, bookingId);
-      const bookingSnapshot = await transaction.get(bookingDocRef);
+      const bookingSnapshot = await readBookingDocument(transaction, bookingDocRef, trace, 'Seriedag');
 
       if (bookingSnapshot.exists()) {
         fetchedBookings.push({
@@ -590,18 +626,25 @@ const BookTrip = () => {
   }
 
   const deleteBooking = async (single:boolean = false) => {
+    const trace = startBookingTrace('Radering');
     try {
       setIsComitting(true);
       // Should not happen, but an extra check
-      if (!isEditing || (!recurrenceId && !existingBooking)) return;
+      if (!isEditing || (!recurrenceId && !existingBooking)) {
+        trace.log('Avbruten: ingen bokning vald');
+        return;
+      }
 
-      if (!await confirmChangeByOther("delete")) return;
+      if (!await confirmChangeByOther("delete")) {
+        trace.log('Avbruten: bekräftelse nekades');
+        return;
+      }
 
-      await runTransaction(db, async (transaction) => {
+      await runBookingTransaction(trace, async (transaction) => {
         if (recurrenceId && !single) {
           // Get all bookings with this recurrence ID
           // Must fetch all real DateCarBookings before updating/deleting all of them.
-           const recurrenceBookings = await getRecurrenceBookings(transaction);
+           const recurrenceBookings = await getRecurrenceBookings(transaction, trace);
           recurrenceBookings.forEach(book => {
             const bookings = book.bookings;
             updateOrDeleteDateBooking(transaction, doc(db, 'date-car-bookings', book.id), bookings.filter(
@@ -615,7 +658,7 @@ const BookTrip = () => {
               dcb.car.id === selectedCar && dcb.date === bookingDate
           );
           if (dateBooking) {
-            const dateBookingsDoc = await transaction.get(doc(db, 'date-car-bookings', dateBooking.id));
+            const dateBookingsDoc = await readBookingDocument(transaction, doc(db, 'date-car-bookings', dateBooking.id), trace, 'Bokningsdag');
             updateOrDeleteDateBooking(transaction, doc(db, 'date-car-bookings', dateBooking.id), dateBookingsDoc.data().bookings.filter(
                 b => b.id !== existingBooking || b.logged
             ));
@@ -625,6 +668,7 @@ const BookTrip = () => {
 
       navigate('/booking-overview');
     } catch (error) {
+      trace.error('Radering misslyckades', error);
       console.error('Delete transaction failed:', error);
       setAlerts([{ type: 'error', message: 'Ett fel uppstod när bokningen skulle tas bort' }]);
     } finally {
@@ -654,17 +698,22 @@ const BookTrip = () => {
   }
 
   const handleBooking = async () => {
+    const trace = startBookingTrace(isEditing ? 'Ändring' : 'Bokning');
     try {
       setIsComitting(true);
+      trace.log('Validering och eventuell bekräftelse startar');
       if (!await validateAllFields() || !await confirmChangeByOther("update")) {
+        trace.log('Avbruten vid validering eller bekräftelse');
         return;
       }
+      trace.log('Validering och eventuell bekräftelse klar');
 
-      if (await createOrUpdateBookings()) {
+      if (await createOrUpdateBookings(trace)) {
         // Navigate to the page where the first booking appears
         navigate('/booking-overview', {state: {date: new Date(bookingDate)}});
       }
     } catch (error) {
+      trace.error('Bokning misslyckades', error);
       console.error('Error saving booking:', error);
       setAlerts([{ type: 'error', message: 'Ett fel uppstod när bokningen skulle sparas' }]);
     } finally {

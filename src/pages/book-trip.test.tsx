@@ -1,13 +1,19 @@
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Provider } from 'react-redux';
 import { MemoryRouter } from 'react-router-dom';
-import { render, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import store, { setAuthState, setBookings, setCarState, setSelectedUsers, setUsers, DateCarBooking, Booking } from '@/store';
 import BookTrip from './book-trip';
 import { BookTripPage } from '@/test/bookTripPage';
 import { getCollectionDocs, resetMockData } from '@/test/mocks';
 import { format, addDays } from 'date-fns';
+import { doc, runTransaction } from 'firebase/firestore';
+import * as firestore from 'firebase/firestore';
+import type { Transaction } from 'firebase/firestore';
+import { db } from '@/db/firebase';
+import { clearBookingDiagnostics, getBookingDiagnostics } from '@/lib/booking-diagnostics';
 
 const navMock = vi.fn();
 vi.mock('react-router-dom', async (orig) => { const mod = await orig(); return { ...mod, useNavigate: () => navMock }; });
@@ -27,6 +33,7 @@ const pushBookingsState = (dcb: DateCarBooking[]) => store.dispatch(setBookings(
 
 describe('BookTrip scenarios', () => {
   beforeEach(() => { resetMockData(); navMock.mockReset(); seedBaseStore(); });
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllEnvs(); clearBookingDiagnostics(); });
 
   it('creates a simple booking and persists it', async () => {
     const page = new BookTripPage();
@@ -38,6 +45,7 @@ describe('BookTrip scenarios', () => {
     await waitFor(() => expect(navMock.mock.calls.some(c => c[0].toString().includes('/booking-overview'))).toBe(true));
     const docs = getCollectionDocs('date-car-bookings');
     expect(docs.length).toBe(1); expect(docs[0].bookings.length).toBe(1);
+    expect(screen.queryByRole('region', { name: 'Bokningsdiagnostik' })).toBeNull();
   });
 
   it('creates a recurring booking across selected weekdays', async () => {
@@ -87,6 +95,68 @@ describe('BookTrip scenarios', () => {
     expect(docs.length).toBe(1);
     const updated = docs[0].bookings.find((b: Booking) => b.id === 'b-existing');
     expect(updated).toBeTruthy(); expect(updated!.endTime).toBe(600); expect(updated!.distance).toBe(15);
+  });
+
+  it('records booking transaction phases when diagnostics are enabled', async () => {
+    vi.stubEnv('VITE_BOOKING_DIAGNOSTICS', 'true');
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter initialEntries={['/book-trip']}><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setDistance('10');
+    await page.submit();
+
+    await waitFor(() => expect(navMock).toHaveBeenCalled());
+    const log = getBookingDiagnostics().map(entry => entry.text).join('\n');
+    expect(log).toContain('Bokning startar');
+    expect(log).toContain('Transaktion startar');
+    expect(log).toContain('Försök 1: transaktionsfunktion klar, väntar på Firestore');
+    expect(log).toContain('Transaktion bekräftad');
+    expect(log).not.toContain('u1@example.com');
+    expect(screen.queryByText('Bokningsdiagnostik')).toBeNull();
+  });
+
+  it('records the pending phase while Firestore has not confirmed the transaction', async () => {
+    vi.stubEnv('VITE_BOOKING_DIAGNOSTICS', 'true');
+    let finishCommit: () => void = () => {};
+    const pendingCommit = new Promise<void>(resolve => { finishCommit = resolve; });
+    vi.spyOn(firestore, 'runTransaction').mockImplementationOnce(async (_db, callback) => {
+      const transaction = { set: vi.fn() } as unknown as Transaction;
+      const result = await callback(transaction);
+      await pendingCommit;
+      return result;
+    });
+
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter initialEntries={['/book-trip']}><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setDistance('10');
+    await page.submit();
+
+    expect(getBookingDiagnostics().some(entry => entry.text.includes('transaktionsfunktion klar, väntar på Firestore'))).toBe(true);
+    expect(getBookingDiagnostics().some(entry => entry.text.includes('Transaktion bekräftad'))).toBe(false);
+    finishCommit();
+    await waitFor(() => expect(getBookingDiagnostics().some(entry => entry.text.includes('Transaktion bekräftad'))).toBe(true));
+  });
+
+  it('records document reads and completion when deleting a booking', async () => {
+    vi.stubEnv('VITE_BOOKING_DIAGNOSTICS', 'true');
+    const existing = buildExistingSingle(format(new Date(), 'yyyy-MM-dd'));
+    await runTransaction(db, async transaction => {
+      transaction.set(doc(db, 'date-car-bookings', existing.id), existing);
+    });
+    pushBookingsState([existing]);
+    render(<Provider store={store}><MemoryRouter initialEntries={[{ pathname: '/book-trip', state: { parent_id: existing.id, booking_id: 'b-existing' } }]}><BookTrip /></MemoryRouter></Provider>);
+    await userEvent.click(screen.getByRole('button', { name: 'Radera bokning' }));
+
+    await waitFor(() => expect(navMock).toHaveBeenCalledWith('/booking-overview'));
+    const log = getBookingDiagnostics().map(entry => entry.text).join('\n');
+    expect(log).toContain('Radering startar');
+    expect(log).toContain('Bokningsdag: läsning startar');
+    expect(log).toContain('Bokningsdag: läsning klar');
+    expect(log).toContain('Transaktion bekräftad');
+    expect(log).not.toContain('dcb-existing');
   });
 });
 

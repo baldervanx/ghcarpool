@@ -235,6 +235,22 @@ inte implementerade.
 
 Lyssnarstarter, slutförda importer, importfel och rapporterade lyssnarfel
 loggas med samling och felkod; kända importfel innehåller även dokument-ID.
+Fördröjning kan följas med `traceId` i loggarna: mottagningstid, kötid,
+importtid samt bokningsimportens förberedelse, databastransaktion och
+SSE-utskick mäts. För upp till tio skapade eller ändrade dokument per
+snapshot loggas även Firestores `updateTime`; den anger inte raderingstid
+eller när användaren klickade. `totalMs` omfattar även väntan och tidigare
+misslyckade försök; `importMs` avser det senaste försöket. Loggen för SSE-utskick visar serverns arbete,
+inte att klienten tagit emot meddelandet.
+
+Öppna appen med `?debugBookingSync=1` (eller lägg till
+`&debugBookingSync=1` om URL:en redan har parametrar) och visa webbläsarens
+debugmeddelanden för att se mottagningstid och, för synkhändelser, `traceId`.
+Inga bokningsuppgifter loggas där. Jämförelse mellan klient och server kräver
+synkroniserade klockor. Oförändrade bokningsföräldrar skickas inte på nytt vid
+varje Firebase-snapshot, men hela snapshoten valideras och stäms fortfarande
+av mot databasen. Serier och resor hanteras som tidigare.
+
 För okända importfel loggas feltyp och, när den kan identifieras, kodposition,
 men inte felmeddelandets innehåll. Omförsök ökar från fem sekunder till högst
 fem minuter. Firestore-biblioteket hanterar vissa tillfälliga anslutningsfel

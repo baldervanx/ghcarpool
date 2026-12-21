@@ -58,7 +58,8 @@ export function recurrencesInWindow(documents: SourceDocument[], cutoff: string)
   });
 }
 
-export async function importRecurrenceSnapshot(projectId: string, documents: SourceDocument[], timezone?: string, scope: SyncScope = 'initial'): Promise<void> {
+export async function importRecurrenceSnapshot(projectId: string, documents: SourceDocument[], timezone?: string, scope: SyncScope = 'initial', traceId?: string): Promise<void> {
+  const started = performance.now();
   if (new Set(documents.map(doc => doc.id)).size !== documents.length) {
     throw new ImportError('DUPLICATE_IDENTITY', 'snapshot');
   }
@@ -75,6 +76,7 @@ export async function importRecurrenceSnapshot(projectId: string, documents: Sou
     if (!isCalendarDate(end) || end >= today
       || (start != null && (!isCalendarDate(start) || start >= today))) throw error;
   }
+  const transactionStarted = performance.now();
   const result = await prisma.$transaction(async tx => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('firebase-booking-import', 0))`;
     const mappings = await tx.firebaseSyncRecurrenceDocument.findMany({ where: { projectId } });
@@ -125,7 +127,15 @@ export async function importRecurrenceSnapshot(projectId: string, documents: Sou
     const users = await tx.user.findMany({ select: { id: true } });
     return { parents, userIds: users.map(user => user.id), retained };
   });
-  for (const parent of result.parents) publishBookingParent(parent, 'update', result.userIds);
+  const transactionFinished = performance.now();
+  for (const parent of result.parents) publishBookingParent(parent, 'update', result.userIds, traceId);
+  if (traceId) console.info('[firebase-sync] recurrence import phases', {
+    traceId,
+    preparationMs: transactionStarted - started,
+    transactionMs: transactionFinished - transactionStarted,
+    publishMs: performance.now() - transactionFinished,
+    publishedParents: result.parents.length,
+  });
   for (const { id } of result.retained) {
     console.warn('[firebase-sync] missing recurrence retained until reconciliation', { documentId: id });
   }

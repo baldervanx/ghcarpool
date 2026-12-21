@@ -6,6 +6,7 @@ import { assertBookingTestDatabase } from './booking-test-database';
 import { addCalendarDays, localClock } from '../domain/time';
 import { bookingInclude } from '../lib/booking-events';
 import { serializeDateCarBooking } from '../lib/serializers';
+import * as sse from '../lib/sse';
 
 const prefix = `fb-${randomUUID()}`;
 const userId = `${prefix}-user`;
@@ -76,6 +77,51 @@ it('imports additions, updates and deletions without deleting unmanaged parents'
   expect(await prisma.dateCarBooking.findUnique({ where: { id: parentId } })).toBeNull();
   expect(await prisma.booking.findUnique({ where: { id: bookingId } })).toBeNull();
   expect(await prisma.dateCarBooking.findUnique({ where: { id: unrelated.id } })).not.toBeNull();
+});
+
+it('publishes only changed parents and still publishes removals and recreated parents', async () => {
+  await importBookingSnapshot(projectId, []);
+  const publishedParents = new Map<string, string>();
+  const traceId = 'fbsync-test';
+  const importCached = (docs: ReturnType<typeof document>[]) => importBookingSnapshot(
+    projectId, docs, undefined, undefined, undefined, undefined, false, undefined, 'initial',
+    { traceId, publishedParents },
+  );
+  const second = {
+    ...document(),
+    id: `${prefix}-other-parent`,
+    data: {
+      ...document().data, date: '2030-01-06',
+      bookings: [{ ...document().data.bookings[0], id: `${prefix}-other-booking` }],
+    },
+  };
+  const events = jest.spyOn(sse, 'sendEvent');
+  try {
+    await importCached([document(), second]);
+    expect(events.mock.calls.filter(call => call[1] === 'update')).toHaveLength(4);
+    events.mockClear();
+    await importCached([document(), second]);
+    expect(events).not.toHaveBeenCalled();
+
+    await importCached([document({ comment: 'changed' }), second]);
+    expect(events.mock.calls.filter(call => call[1] === 'update')).toHaveLength(2);
+    expect(events).toHaveBeenCalledWith(
+      `bookings:${userId}`, 'update', expect.objectContaining({ id: parentId }), traceId,
+    );
+    events.mockClear();
+    await importCached([second]);
+    expect(events).toHaveBeenCalledWith(
+      `bookings:${userId}`, 'remove', expect.objectContaining({ id: parentId }), traceId,
+    );
+    events.mockClear();
+    await importCached([document({ comment: 'changed' }), second]);
+    expect(events).toHaveBeenCalledWith(
+      `bookings:${userId}`, 'update', expect.objectContaining({ id: parentId }), traceId,
+    );
+  } finally {
+    events.mockRestore();
+    await importBookingSnapshot(projectId, []);
+  }
 });
 
 it('does not partially apply an invalid snapshot', async () => {

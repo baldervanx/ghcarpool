@@ -1,6 +1,7 @@
 import { Client } from 'pg';
+import { randomUUID } from 'node:crypto';
 import { importBookingSnapshot } from './bookings';
-import { importErrorDetails, type SourceDocument } from './source';
+import { importErrorDetails, sourceDate, type SourceDocument } from './source';
 import { importTripSnapshot, inspectTripDocuments, tripsInWindow } from './trips';
 import { importRecurrenceSnapshot, inspectRecurrenceDocuments, recurrencesInWindow } from './recurrences';
 import { startOfLocalDate, syncCalendar, syncCutoff, type SyncScope } from './calendar';
@@ -19,7 +20,10 @@ function retryDelay(failures: number): number {
 
 interface BookingSnapshotQuery {
   onSnapshot(
-    onNext: (snapshot: { docs: ReadonlyArray<{ id: string; data(): unknown; createTime?: unknown }> }) => void,
+    onNext: (snapshot: {
+      docs: ReadonlyArray<{ id: string; data(): unknown; createTime?: unknown }>;
+      docChanges?(): ReadonlyArray<{ type: 'added' | 'modified' | 'removed'; doc: { id: string; updateTime?: unknown } }>;
+    }) => void,
     onError: (error: Error) => void,
   ): () => void;
 }
@@ -40,10 +44,11 @@ interface SyncDependencies {
 }
 
 export function listenToBookingChanges(db: BookingSnapshotSource, projectId: string, dependencies?: SyncDependencies, timezone?: string, scope: SyncScope = 'initial'): () => void {
+  const publishedParents = new Map<string, string>();
   return listenToCollectionChanges(db, 'date-car-bookings', projectId,
-    (id, docs) => importBookingSnapshot(
+    (id, docs, traceId) => importBookingSnapshot(
       id, docs, dependencies?.recurrenceIds, dependencies?.invalidRecurrenceIds, dependencies?.invalidTripIds,
-      dependencies?.tripIds, dependencies !== undefined, timezone, scope,
+      dependencies?.tripIds, dependencies !== undefined, timezone, scope, { traceId, publishedParents },
     ), {
       registerRefresh: refresh => { if (dependencies) dependencies.refreshBookings = refresh; },
       onSnapshot: () => dependencies?.onCollectionState?.('date-car-bookings', false),
@@ -85,8 +90,8 @@ export function listenToTripChanges(db: BookingSnapshotSource, projectId: string
 }
 
 export function listenToRecurrenceChanges(db: BookingSnapshotSource, projectId: string, dependencies?: SyncDependencies, timezone?: string, scope: SyncScope = 'initial'): () => void {
-  return listenToCollectionChanges(db, 'recurrence', projectId, async (id, docs) => {
-    await importRecurrenceSnapshot(id, docs, timezone, scope);
+  return listenToCollectionChanges(db, 'recurrence', projectId, async (id, docs, traceId) => {
+    await importRecurrenceSnapshot(id, docs, timezone, scope, traceId);
   }, {
     onSnapshot: () => {
       if (dependencies) {
@@ -119,7 +124,7 @@ function listenToCollectionChanges(
   db: BookingSnapshotSource,
   collection: string,
   projectId: string,
-  importSnapshot: (projectId: string, documents: SourceDocument[]) => Promise<void>,
+  importSnapshot: (projectId: string, documents: SourceDocument[], traceId: string) => Promise<void>,
   options?: {
     onSnapshot?: (documents: SourceDocument[]) => void;
     onImported?: (documents: SourceDocument[]) => void;
@@ -134,7 +139,8 @@ function listenToCollectionChanges(
   let listenerRetry: ReturnType<typeof setTimeout> | undefined;
   let importRetry: ReturnType<typeof setTimeout> | undefined;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  let pending: SourceDocument[] | undefined;
+  type PendingSnapshot = { documents: SourceDocument[]; traceId: string; receivedAt: number; receivedMonotonic: number };
+  let pending: PendingSnapshot | undefined;
   let latest: SourceDocument[] | undefined;
   let importing = false;
   let generation = 0;
@@ -148,16 +154,24 @@ function listenToCollectionChanges(
       const snapshot = pending;
       pending = undefined;
       const snapshotGeneration = generation;
+      const importStarted = performance.now();
       try {
-        await importSnapshot(projectId, snapshot);
+        await importSnapshot(projectId, snapshot.documents, snapshot.traceId);
         importFailures = 0;
-        if (!stopped && generation === snapshotGeneration && !pending) options?.onImported?.(snapshot);
-        console.info('[firebase-sync] snapshot imported', { collection, documents: snapshot.length });
+        if (!stopped && generation === snapshotGeneration && !pending) options?.onImported?.(snapshot.documents);
+        const finished = performance.now();
+        console.info('[firebase-sync] snapshot imported', {
+          collection, traceId: snapshot.traceId, documents: snapshot.documents.length,
+          receivedAt: new Date(snapshot.receivedAt).toISOString(),
+          queueMs: importStarted - snapshot.receivedMonotonic,
+          importMs: finished - importStarted,
+          totalMs: finished - snapshot.receivedMonotonic,
+        });
       } catch (error) {
         if (stopped || generation !== snapshotGeneration) continue;
         const delay = pending ? 0 : retryDelay(importFailures++);
         console.error('[firebase-sync] import failed; retrying', {
-          collection, ...importErrorDetails(error), retryInMs: delay,
+          collection, traceId: snapshot.traceId, ...importErrorDetails(error), retryInMs: delay,
         });
         if (pending) continue;
         pending = snapshot;
@@ -231,9 +245,28 @@ function listenToCollectionChanges(
       snapshot => {
         if (stopped || generation !== currentGeneration) return;
         try {
-          pending = snapshot.docs.map(doc => ({ id: doc.id, data: doc.data(), createTime: doc.createTime }));
-          latest = pending;
-          options?.onSnapshot?.(pending);
+          const receivedAt = Date.now();
+          const receivedMonotonic = performance.now();
+          const documents = snapshot.docs.map(doc => ({ id: doc.id, data: doc.data(), createTime: doc.createTime }));
+          const traceId = `fbsync-${randomUUID()}`;
+          if (pending) console.info('[firebase-sync] pending snapshot superseded', {
+            collection, traceId: pending.traceId, supersededBy: traceId,
+          });
+          pending = { documents, traceId, receivedAt, receivedMonotonic };
+          latest = documents;
+          const changes = snapshot.docChanges?.();
+          console.info('[firebase-sync] snapshot received', {
+            collection, traceId, receivedAt: new Date(receivedAt).toISOString(), documents: documents.length,
+            ...(changes ? {
+              changeCount: changes.length,
+              changes: changes.slice(0, 10).map(change => {
+                const updated = change.type === 'removed' ? null : sourceDate(change.doc.updateTime);
+                return { type: change.type, ...(updated ? { sourceUpdatedAt: updated.toISOString() } : {}) };
+              }),
+              omittedChanges: Math.max(0, changes.length - 10),
+            } : {}),
+          });
+          options?.onSnapshot?.(documents);
           listenerFailures = 0;
           importFailures = 0;
           if (importRetry) clearTimeout(importRetry);
@@ -257,7 +290,13 @@ function listenToCollectionChanges(
 
   options?.registerRefresh?.(() => {
     if (stopped || !latest) return;
-    pending = latest;
+    if (!pending) {
+      pending = {
+        documents: latest, traceId: `fbsync-${randomUUID()}`,
+        receivedAt: Date.now(), receivedMonotonic: performance.now(),
+      };
+      console.info('[firebase-sync] dependency refresh queued', { collection, traceId: pending.traceId });
+    }
     options?.onSnapshot?.(latest);
     if (importRetry) {
       clearTimeout(importRetry);

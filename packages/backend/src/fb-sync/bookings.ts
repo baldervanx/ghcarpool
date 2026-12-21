@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import prisma from '../db/prisma';
 import { bookingInclude, publishBookingParent } from '../lib/booking-events';
+import { serializeDateCarBooking } from '../lib/serializers';
 import { isCalendarDate } from '../lib/recurrence';
 import { sendEvent } from '../lib/sse';
 import { startOfLocalDate, syncCalendar, syncCutoff, type SyncScope } from './calendar';
@@ -70,7 +71,9 @@ export async function importBookingSnapshot(
   requireSourceConfirmation = false,
   timezone?: string,
   scope: SyncScope = 'initial',
+  diagnostics?: { traceId: string; publishedParents: Map<string, string> },
 ): Promise<void> {
+  const started = performance.now();
   const settings = await prisma.settings.findUnique({ where: { id: 'main' }, select: { timezone: true } });
   const zone = timezone ?? settings?.timezone;
   const { today, timezone: resolvedTimezone } = syncCalendar(zone);
@@ -108,6 +111,7 @@ export async function importBookingSnapshot(
       !== sources.reduce((sum, source) => sum + source.bookings.length, 0)) {
     throw new ImportError('DUPLICATE_IDENTITY', 'snapshot');
   }
+  const transactionStarted = performance.now();
   const result = await prisma.$transaction(async tx => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('firebase-booking-import', 0))`;
     const mappings = await tx.firebaseSyncBookingDocument.findMany({ where: { projectId } });
@@ -291,13 +295,40 @@ export async function importBookingSnapshot(
     const users = await tx.user.findMany({ select: { id: true } });
     return { parents: importedParents, deleted, userIds: users.map(user => user.id), detachedRecurrences };
   });
+  const transactionFinished = performance.now();
   if (historicalDuplicates.size || result.detachedRecurrences) {
     console.warn('[firebase-sync] historical booking exceptions', {
       duplicateGroups: historicalDuplicates.size, missingRecurrences: result.detachedRecurrences,
     });
   }
-  for (const parent of result.parents) publishBookingParent(parent, 'update', result.userIds);
+  let published = 0;
+  for (const parent of result.parents) {
+    const { updatedAt: _updatedAt, ...content } = serializeDateCarBooking(parent);
+    const fingerprint = diagnostics && JSON.stringify(content);
+    if (diagnostics && fingerprint && diagnostics.publishedParents.get(parent.id) === fingerprint) continue;
+    publishBookingParent(parent, 'update', result.userIds, diagnostics?.traceId);
+    if (diagnostics && fingerprint) diagnostics.publishedParents.set(parent.id, fingerprint);
+    published++;
+  }
   for (const parent of result.deleted) {
-    for (const userId of result.userIds) sendEvent(`bookings:${userId}`, 'remove', parent);
+    for (const userId of result.userIds) {
+      if (diagnostics) sendEvent(`bookings:${userId}`, 'remove', parent, diagnostics.traceId);
+      else sendEvent(`bookings:${userId}`, 'remove', parent);
+    }
+    diagnostics?.publishedParents.delete(parent.id);
+  }
+  if (diagnostics) {
+    const currentIds = new Set(result.parents.map(parent => parent.id));
+    for (const id of diagnostics.publishedParents.keys()) {
+      if (!currentIds.has(id)) diagnostics.publishedParents.delete(id);
+    }
+    console.info('[firebase-sync] booking import phases', {
+      traceId: diagnostics.traceId,
+      preparationMs: transactionStarted - started,
+      transactionMs: transactionFinished - transactionStarted,
+      publishMs: performance.now() - transactionFinished,
+      publishedParents: published,
+      removedParents: result.deleted.length,
+    });
   }
 }

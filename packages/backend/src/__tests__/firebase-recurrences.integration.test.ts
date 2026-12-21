@@ -102,6 +102,31 @@ isolated('Firebase recurrence import with isolated PostgreSQL', () => {
     expect(await prisma.recurrence.findUnique({ where: { id: otherId } })).not.toBeNull();
   });
 
+  it('does not suppress updates when linked recurrence content changes', async () => {
+    const diagnostics = { traceId: 'fbsync-test', publishedParents: new Map<string, string>() };
+    const importCached = () => importBookingSnapshot(
+      projectId, [booking()], undefined, undefined, undefined, undefined, false, undefined, 'initial', diagnostics,
+    );
+    await importRecurrenceSnapshot(projectId, [document()]);
+    await importCached();
+    const events = jest.spyOn(sse, 'sendEvent');
+    await importCached();
+    expect(events).not.toHaveBeenCalled();
+    await importRecurrenceSnapshot(projectId, [document(recurrenceId, { isMultiDay: true })], undefined, 'initial', diagnostics.traceId);
+    expect(events).toHaveBeenCalledWith(
+      `bookings:${userId}`, 'update',
+      expect.objectContaining({ bookings: [expect.objectContaining({ isMultiDay: true })] }),
+      diagnostics.traceId,
+    );
+    events.mockClear();
+    await importCached();
+    expect(events).toHaveBeenCalledWith(
+      `bookings:${userId}`, 'update',
+      expect.objectContaining({ bookings: [expect.objectContaining({ isMultiDay: true })] }),
+      diagnostics.traceId,
+    );
+  });
+
   it('rejects invalid metadata and does not adopt an unrelated local series', async () => {
     await importRecurrenceSnapshot(projectId, [document()]);
     await expect(importRecurrenceSnapshot(projectId, [document(recurrenceId, { recurringDays: [0, 0] })]))

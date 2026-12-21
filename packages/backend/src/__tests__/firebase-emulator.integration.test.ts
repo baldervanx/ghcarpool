@@ -6,6 +6,7 @@ import { listenToBookingChanges, listenToRecurrenceChanges, listenToTripChanges,
 import { assertBookingTestDatabase } from './booking-test-database';
 import { addCalendarDays, localClock, localTimeInstants } from '../domain/time';
 import { syncCalendar } from '../fb-sync/calendar';
+import * as sse from '../lib/sse';
 
 const enabled = process.env.FIREBASE_SYNC_EMULATOR_INTEGRATION === 'true' ? describe : describe.skip;
 
@@ -37,8 +38,8 @@ enabled('Firestore to PostgreSQL integration', () => {
   };
 
   beforeAll(async () => {
-    if (!['127.0.0.1:18573', '127.0.0.1:18574'].includes(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
-      throw new Error('Integration test requires the local Firestore emulator on port 18573 or 18574');
+    if (!['127.0.0.1:18573', '127.0.0.1:18574', '127.0.0.1:18575'].includes(process.env.FIRESTORE_EMULATOR_HOST ?? '')) {
+      throw new Error('Integration test requires the local Firestore emulator on port 18573, 18574 or 18575');
     }
     await assertBookingTestDatabase();
     const database = decodeURIComponent(new URL(process.env.DATABASE_URL!).pathname.slice(1));
@@ -101,6 +102,8 @@ enabled('Firestore to PostgreSQL integration', () => {
 
   it('imports real Firestore additions, edits and removals', async () => {
     if (!firestore) throw new Error('Firestore emulator is not initialized');
+    const info = jest.spyOn(console, 'info');
+    const events = jest.spyOn(sse, 'sendEvent');
     const doc = firestore.collection('date-car-bookings').doc(parentId);
     const booking = {
       id: bookingId, startTime: 480, endTime: 540,
@@ -112,6 +115,14 @@ enabled('Firestore to PostgreSQL integration', () => {
 
     await doc.update({ bookings: [{ ...booking, startTime: 600, endTime: 660 }] });
     await waitUntil(async () => (await prisma.booking.findUnique({ where: { id: bookingId } }))?.startTime === 600);
+    if (process.env.FIREBASE_SYNC_SERVER_INTEGRATION !== 'true') {
+      await waitUntil(async () => events.mock.calls.some(([, event, data, traceId]) =>
+        event === 'update' && (data as { id?: string }).id === parentId
+        && !!traceId && info.mock.calls.some(([message, details]) =>
+          message === '[firebase-sync] snapshot received' && details?.traceId === traceId
+          && details.changes?.some((change: { type: string; sourceUpdatedAt?: string }) =>
+            change.type === 'modified' && !!change.sourceUpdatedAt))));
+    }
 
     await doc.delete();
     await waitUntil(async () => !await prisma.dateCarBooking.findUnique({ where: { id: parentId } }));

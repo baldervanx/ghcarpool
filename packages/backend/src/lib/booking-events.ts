@@ -17,6 +17,7 @@ export function publishBookingParent(
   parent: BookingParent,
   event: 'add' | 'update',
   extraUserIds: string[] = [],
+  eventId?: string,
 ) {
   const userIds = new Set([
     ...extraUserIds,
@@ -26,5 +27,8 @@ export function publishBookingParent(
     ]),
   ]);
   const serialized = serializeDateCarBooking(parent);
-  for (const userId of userIds) sendEvent(`bookings:${userId}`, event, serialized);
+  for (const userId of userIds) {
+    if (eventId) sendEvent(`bookings:${userId}`, event, serialized, eventId);
+    else sendEvent(`bookings:${userId}`, event, serialized);
+  }
 }

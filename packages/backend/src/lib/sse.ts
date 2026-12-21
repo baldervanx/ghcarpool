@@ -25,10 +25,11 @@ export function unsubscribe(client: SseClient): void {
   clients.get(client.channel)?.delete(client);
 }
 
-export function sendEvent(channel: string, event: SseEvent, data: unknown): void {
+export function sendEvent(channel: string, event: SseEvent, data: unknown, eventId?: string): void {
   const targets = clients.get(channel);
   if (!targets) return;
-  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  // An empty ID clears the previous event's ID in EventSource.
+  const payload = `id: ${eventId ?? ''}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const client of targets) {
     client.res.write(payload);
   }

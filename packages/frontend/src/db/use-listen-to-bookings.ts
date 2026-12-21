@@ -68,6 +68,7 @@ export function useListenToBookings() {
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     let generation = 0;
+    const logSyncTiming = new URLSearchParams(window.location.search).get('debugBookingSync') === '1';
     const pending = new Set<ReturnType<typeof beginBookingSnapshot>>();
     const { startDate, endDate } = defaultDateRange();
     const defaultMonths = monthKeysInRange(startDate, endDate);
@@ -122,6 +123,8 @@ export function useListenToBookings() {
 
       const handle = (type: 'add' | 'update' | 'remove') => (message: MessageEvent) => {
         if (cancelled || stream !== es) return;
+        const receivedAt = logSyncTiming ? new Date().toISOString() : '';
+        const started = logSyncTiming ? performance.now() : 0;
         const event: BookingEvent = type === 'remove'
           ? { type, data: JSON.parse(message.data) as { id: string; date: string } }
           : { type, data: JSON.parse(message.data) as DateCarBooking };
@@ -132,6 +135,9 @@ export function useListenToBookings() {
         const month = bookingCacheMonthKey(event.data.date);
         const existing = bookingCacheRead(month);
         if (existing) bookingCacheWrite(month, applyBookingEvent(existing.bookings, event), new Date().toISOString());
+        if (logSyncTiming) console.debug('[booking-sync] event received', {
+          traceId: message.lastEventId || null, type, receivedAt, processingMs: performance.now() - started,
+        });
       };
 
       es.addEventListener('add', handle('add'));

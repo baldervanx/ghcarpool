@@ -21,8 +21,8 @@ class FakeEventSource {
     this.listeners.set(type, handler);
   }
   open() { this.onopen?.(); }
-  emit(type: string, data: unknown) {
-    this.listeners.get(type)?.(new MessageEvent(type, { data: JSON.stringify(data) }));
+  emit(type: string, data: unknown, lastEventId = '') {
+    this.listeners.get(type)?.(new MessageEvent(type, { data: JSON.stringify(data), lastEventId }));
   }
 }
 
@@ -60,6 +60,26 @@ afterEach(() => {
 });
 
 describe('booking stream reconciliation', () => {
+  it('logs a trace and receipt time only when timing diagnostics are enabled', async () => {
+    window.history.replaceState({}, '', '/?debugBookingSync=1');
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    vi.spyOn(bookingsApi, 'list').mockResolvedValue(response([]));
+    const { unmount } = renderHook(() => useListenToBookings(), { wrapper });
+    const date = format(new Date(), 'yyyy-MM-dd');
+    await act(async () => { FakeEventSource.instances[0].open(); });
+    act(() => FakeEventSource.instances[0].emit('update', booking('one', date), 'fbsync-123'));
+    expect(debug).toHaveBeenCalledWith('[booking-sync] event received', expect.objectContaining({
+      traceId: 'fbsync-123', type: 'update', receivedAt: expect.any(String), processingMs: expect.any(Number),
+    }));
+    unmount();
+    window.history.replaceState({}, '', '/');
+    debug.mockClear();
+    const second = renderHook(() => useListenToBookings(), { wrapper });
+    act(() => FakeEventSource.instances[1].emit('update', booking('two', date), 'fbsync-456'));
+    expect(debug).not.toHaveBeenCalled();
+    second.unmount();
+  });
+
   it('replaces stale cache and replays events received while fetching', async () => {
     const date = format(new Date(), 'yyyy-MM-dd');
     const month = date.slice(0, 7);

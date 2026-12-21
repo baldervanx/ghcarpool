@@ -64,6 +64,47 @@ describe('Firebase query window', () => {
     expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 
+  it('logs source timestamps, queue time and the same trace for a queued snapshot', async () => {
+    let finishFirst!: () => void;
+    const importer = jest.spyOn(bookings, 'importBookingSnapshot')
+      .mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }))
+      .mockResolvedValueOnce();
+    type Snapshot = {
+      docs: Array<{ id: string; data(): unknown }>;
+      docChanges(): Array<{ type: 'modified' | 'removed'; doc: { id: string; updateTime: Date } }>;
+    };
+    let emit!: (snapshot: Snapshot) => void;
+    const source: BookingSnapshotSource = {
+      collection: () => ({ where: () => ({
+        onSnapshot: onNext => { emit = onNext; return () => {}; },
+      }) }),
+    };
+    const stop = listenToBookingChanges(source, 'demo-test');
+    const updateTime = new Date('2026-12-20T11:59:59Z');
+    emit({ docs: [], docChanges: () => [{ type: 'modified', doc: { id: 'one', updateTime } }] });
+    emit({ docs: [], docChanges: () => [
+      { type: 'modified', doc: { id: 'one', updateTime } },
+      { type: 'removed', doc: { id: 'two', updateTime } },
+    ] });
+    jest.advanceTimersByTime(50);
+    finishFirst();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    const traceId = importer.mock.calls[1][9]?.traceId;
+    expect(traceId).toMatch(/^fbsync-/);
+    expect(console.info).toHaveBeenCalledWith('[firebase-sync] snapshot received', expect.objectContaining({
+      traceId, changes: [
+        { type: 'modified', sourceUpdatedAt: updateTime.toISOString() },
+        { type: 'removed' },
+      ],
+    }));
+    expect(console.info).toHaveBeenCalledWith('[firebase-sync] snapshot imported', expect.objectContaining({
+      traceId, queueMs: 50, totalMs: 50,
+    }));
+    stop();
+  });
+
   it('uses the last day of February when the current date is a leap day', () => {
     jest.setSystemTime(new Date('2028-02-29T12:00:00Z'));
     const values: Array<string | Date> = [];

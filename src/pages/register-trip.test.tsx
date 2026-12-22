@@ -1,9 +1,9 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { addDays, format } from 'date-fns';
-import type { DateCarBooking } from '@/store';
+import { setSelectedUsers, type DateCarBooking } from '@/store';
 import { doc, runTransaction } from 'firebase/firestore';
 import * as firestore from 'firebase/firestore';
 import { db } from '@/db/firebase';
@@ -51,7 +51,12 @@ vi.mock('@/db/save-trip', async importOriginal => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.dispatch.mockReset();
+  mocks.state.car.selectedCar = 'car1';
+  mocks.state.user.selectedUsers = ['user1'];
+  mocks.state.user.users = [{ id: 'user1' }];
   mocks.state.trip.trips[0].byUser.id = 'user1';
+  mocks.state.trip.trips[0].odo = 110;
   mocks.state.booking.bookings = [];
   resetMockData();
   mocks.deleteTrip.mockResolvedValue(undefined);
@@ -75,18 +80,39 @@ describe('RegisterTrip deletion', () => {
   });
 
   describe('RegisterTrip booking selection and saving', () => {
+    it('does not accept fractional or negative odometer input', async () => {
+      render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await screen.findByText(/Ingen ologgad bokning hittades/);
+      const input = document.querySelectorAll('input[type="number"]')[2] as HTMLInputElement;
+      fireEvent.change(input, { target: { value: '12' } });
+      fireEvent.change(input, { target: { value: '12.5' } });
+      expect(input.value).toBe('12');
+      fireEvent.change(input, { target: { value: '-1' } });
+      expect(input.value).toBe('12');
+    });
+
+    it('does not save an odometer value outside the sync database integer range', async () => {
+      mocks.state.trip.trips[0].odo = 2147483640;
+      render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await screen.findByText(/Ingen ologgad bokning hittades/);
+      fireEvent.change(document.querySelectorAll('input[type="number"]')[2], { target: { value: '48' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Spara resa' }));
+      expect(await screen.findByText(/Mätarställning och sträcka måste vara giltiga heltal/)).toBeTruthy();
+      expect(mocks.saveTrip).not.toHaveBeenCalled();
+    });
+
     it('uses the earliest eligible booking even when opened from a different booking', async () => {
       const date = format(addDays(new Date(), -1), 'yyyy-MM-dd');
       const laterDate = format(new Date(), 'yyyy-MM-dd');
-      const makeBooking = (id: string, endTime: number, logged?: string) => ({
+      const makeBooking = (id: string, endTime: number, logged?: string, user = 'user1') => ({
         id, startTime: endTime - 60, endTime, distance: 10, destination: '',
-        users: [{ id: 'user1' }], byUser: { id: 'user1' }, ...(logged ? { logged } : {}),
+        users: [{ id: user }], byUser: { id: user }, ...(logged ? { logged } : {}),
       });
       const day = {
         id: 'day', date, car: { id: 'car1' },
-        bookings: [makeBooking('stale', 540), makeBooking('logged', 600, 'old-trip'), makeBooking('eligible', 660)],
+        bookings: [makeBooking('stale', 540), makeBooking('logged', 600, 'old-trip'), makeBooking('eligible', 660, undefined, 'user2')],
       };
-      const today = { id: 'today', date: laterDate, car: { id: 'car1' }, bookings: [makeBooking('clicked', 720)] };
+      const today = { id: 'today', date: laterDate, car: { id: 'car1' }, bookings: [makeBooking('clicked', 720, undefined, 'user3')] };
       mocks.state.booking.bookings = [day, today];
       render(<MemoryRouter initialEntries={[{
         pathname: '/register-trip',
@@ -96,6 +122,115 @@ describe('RegisterTrip deletion', () => {
       expect(await screen.findByLabelText(/För bokning.*sluttid 11:00/)).toBeTruthy();
       expect(screen.getByText(/Observera: Du loggar en bokning från/)).toBeTruthy();
       expect(screen.getByText(/Den valda bokningen är inte nästa ologgade/)).toBeTruthy();
+      expect(mocks.dispatch).toHaveBeenLastCalledWith(setSelectedUsers(['user2']));
+    });
+
+    it('defaults to the connected booking users, and resets them when the connection changes', async () => {
+      mocks.dispatch.mockImplementation(action => {
+        if (setSelectedUsers.match(action)) mocks.state.user.selectedUsers = action.payload;
+      });
+      const date = format(new Date(), 'yyyy-MM-dd');
+      mocks.state.booking.bookings = [{
+        id: 'day', date, car: { id: 'car1' }, bookings: [{
+          id: 'booking', startTime: 480, endTime: 540, distance: 10, destination: '',
+          users: [{ id: 'user2' }, { id: 'user3' }], byUser: { id: 'user2' },
+        }],
+      }];
+      mocks.saveTrip.mockResolvedValue(undefined);
+      const { rerender } = render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      const checkbox = await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      expect(mocks.state.user.selectedUsers).toEqual(['user2', 'user3']);
+
+      fireEvent.click(checkbox);
+      expect(mocks.state.user.selectedUsers).toEqual(['user1']);
+      fireEvent.click(checkbox);
+      expect(mocks.state.user.selectedUsers).toEqual(['user2', 'user3']);
+
+      mocks.state.user.selectedUsers = ['user3'];
+      mocks.dispatch.mockClear();
+      mocks.state.booking.bookings = [...mocks.state.booking.bookings];
+      mocks.state.user.users = [...mocks.state.user.users, { id: 'user2' }];
+      rerender(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      expect(mocks.dispatch).not.toHaveBeenCalledWith(setSelectedUsers(['user2', 'user3']));
+      expect(mocks.state.user.selectedUsers).toEqual(['user3']);
+
+      fireEvent.click(screen.getByLabelText(/För bokning.*sluttid 09:00/));
+      fireEvent.click(screen.getByLabelText(/För bokning.*sluttid 09:00/));
+      fireEvent.change(document.querySelectorAll('input[type="number"]')[2], { target: { value: '120' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Spara resa' }));
+      await waitFor(() => expect(mocks.saveTrip).toHaveBeenCalled());
+      expect(mocks.saveTrip.mock.calls[0][1].users.map((ref: { id: string }) => ref.id))
+        .toEqual(['user2', 'user3']);
+    });
+
+    it('uses the current user when switching to a car without a booking', async () => {
+      const date = format(new Date(), 'yyyy-MM-dd');
+      mocks.state.booking.bookings = [{
+        id: 'day', date, car: { id: 'car1' }, bookings: [{
+          id: 'booking', startTime: 480, endTime: 540, distance: 10, destination: '',
+          users: [{ id: 'user2' }], byUser: { id: 'user2' },
+        }],
+      }];
+      const { rerender } = render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      expect(mocks.dispatch).toHaveBeenLastCalledWith(setSelectedUsers(['user2']));
+
+      mocks.state.car.selectedCar = 'car2';
+      rerender(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await screen.findByText(/Ingen ologgad bokning hittades/);
+      expect(mocks.dispatch).toHaveBeenLastCalledWith(setSelectedUsers(['user1']));
+
+      mocks.dispatch.mockClear();
+      mocks.state.car.selectedCar = 'car3';
+      rerender(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await waitFor(() => expect(mocks.dispatch).toHaveBeenCalledWith(setSelectedUsers(['user1'])));
+    });
+
+    it('restores booking users when leaving edit mode, or the current user if disconnected', async () => {
+      const date = format(new Date(), 'yyyy-MM-dd');
+      mocks.state.booking.bookings = [{
+        id: 'day', date, car: { id: 'car1' }, bookings: [{
+          id: 'booking', startTime: 480, endTime: 540, distance: 10, destination: '',
+          users: [{ id: 'user2' }], byUser: { id: 'user2' },
+        }],
+      }];
+      render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      fireEvent.click(screen.getByLabelText('Redigera din senaste resa'));
+      expect(mocks.dispatch).toHaveBeenLastCalledWith(setSelectedUsers(['user1']));
+      fireEvent.click(screen.getByLabelText('Redigera din senaste resa'));
+      await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      expect(mocks.dispatch).toHaveBeenLastCalledWith(setSelectedUsers(['user2']));
+      fireEvent.click(screen.getByLabelText(/För bokning.*sluttid 09:00/));
+      fireEvent.click(screen.getByLabelText('Redigera din senaste resa'));
+      fireEvent.click(screen.getByLabelText('Redigera din senaste resa'));
+      await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      expect(mocks.dispatch).toHaveBeenLastCalledWith(setSelectedUsers(['user1']));
+    });
+
+    it('does not replace trip users when the suggested booking changes during editing', async () => {
+      const date = format(new Date(), 'yyyy-MM-dd');
+      const booking = {
+        id: 'booking', startTime: 480, endTime: 540, distance: 10, destination: '',
+        users: [{ id: 'user2' }], byUser: { id: 'user2' },
+      };
+      mocks.state.booking.bookings = [{ id: 'day', date, car: { id: 'car1' }, bookings: [booking] }];
+      const { rerender } = render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      fireEvent.click(screen.getByLabelText('Redigera din senaste resa'));
+      mocks.dispatch.mockClear();
+
+      mocks.state.booking.bookings = [{
+        id: 'day', date, car: { id: 'car1' },
+        bookings: [{ ...booking, id: 'other', users: [{ id: 'user3' }] }],
+      }];
+      rerender(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await act(async () => {});
+      expect(mocks.dispatch).not.toHaveBeenCalledWith(setSelectedUsers(['user3']));
+      fireEvent.click(screen.getByLabelText('Redigera din senaste resa'));
+      await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      expect(mocks.dispatch).toHaveBeenLastCalledWith(setSelectedUsers(['user3']));
     });
 
     it('reuses the same trip reference after an uncertain save failure', async () => {

@@ -263,6 +263,7 @@ await db.doc(`recurrence/${multiDayRecId}`).set({
   isMultiDay: true,
   recurringStartDate: dateStr(-2),
   recurringEndDate:   dateStr(+1),
+  recurringDays: [],
 });
 // Dag 1: 2 dagar sedan – startTid 08:00 → 24:00
 await db.doc('date-car-bookings/dcb_md_bil3_d1').set({

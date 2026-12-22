@@ -31,6 +31,7 @@ function buildExistingSingle(date: string): DateCarBooking {
   return { id: 'dcb-existing', date, car: { id: 'car1' }, bookings: [{ id: 'b-existing', users: [{ id: 'u1' }], startTime: 480, endTime: 540, distance: 5, destination: 'X', byUser: { id: 'u1' }, comment: 'Existing' }] } as any;
 }
 const pushBookingsState = (dcb: DateCarBooking[]) => store.dispatch(setBookings(dcb));
+const firestoreDay = (day: DateCarBooking) => ({ ...day, car: doc(db, 'cars', day.car.id) });
 
 describe('BookTrip scenarios', () => {
   beforeEach(() => { resetMockData(); navMock.mockReset(); seedBaseStore(); });
@@ -47,6 +48,246 @@ describe('BookTrip scenarios', () => {
     const docs = getCollectionDocs('date-car-bookings');
     expect(docs.length).toBe(1); expect(docs[0].bookings.length).toBe(1);
     expect(screen.queryByRole('region', { name: 'Bokningsdiagnostik' })).toBeNull();
+  });
+
+  it('uses the server booking day when the local booking list is stale', async () => {
+    const date = format(new Date(), 'yyyy-MM-dd');
+    const existing = buildExistingSingle(date);
+    await runTransaction(db, async transaction => {
+      transaction.set(doc(db, 'date-car-bookings', existing.id), firestoreDay(existing));
+    });
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('09', '00');
+    await page.selectEnd('10', '00');
+    await page.setDistance('10');
+    await page.submit();
+    await waitFor(() => expect(navMock).toHaveBeenCalled());
+    const docs = getCollectionDocs('date-car-bookings');
+    expect(docs).toHaveLength(1);
+    expect(docs[0].id).toBe(existing.id);
+    expect(docs[0].bookings).toHaveLength(2);
+  });
+
+  it('rejects an overlapping booking found on the server but missing locally', async () => {
+    const existing = buildExistingSingle(format(new Date(), 'yyyy-MM-dd'));
+    await runTransaction(db, async transaction => {
+      transaction.set(doc(db, 'date-car-bookings', existing.id), firestoreDay(existing));
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setDistance('10');
+    await page.submit();
+    expect(await screen.findByText(/krockar med bokning/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(1);
+    expect(getCollectionDocs('date-car-bookings')[0].bookings).toHaveLength(1);
+    expect(navMock).not.toHaveBeenCalled();
+  });
+
+  it('checks a booking day created after the server read before creating its own', async () => {
+    const date = format(new Date(), 'yyyy-MM-dd');
+    const existing = buildExistingSingle(date);
+    const originalRead = firestore.getDocsFromServer;
+    vi.spyOn(firestore, 'getDocsFromServer').mockImplementationOnce(async bookingQuery => {
+      const snapshot = await originalRead(bookingQuery);
+      await runTransaction(db, async transaction => {
+        transaction.set(doc(db, 'date-car-bookings', `dcb_${date}_car1`), firestoreDay(existing));
+      });
+      return snapshot;
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setDistance('10');
+    await page.submit();
+    expect(await screen.findByText(/krockar med bokning/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(1);
+    expect(getCollectionDocs('date-car-bookings')[0].bookings).toHaveLength(1);
+    expect(navMock).not.toHaveBeenCalled();
+  });
+
+  it('does not save when the server already has duplicate booking days', async () => {
+    const existing = buildExistingSingle(format(new Date(), 'yyyy-MM-dd'));
+    await runTransaction(db, async transaction => {
+      transaction.set(doc(db, 'date-car-bookings', 'first'), firestoreDay(existing));
+      transaction.set(doc(db, 'date-car-bookings', 'second'), firestoreDay(existing));
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('10', '00');
+    await page.selectEnd('11', '00');
+    await page.setDistance('10');
+    await page.submit();
+    expect(await screen.findByText(/Bokningsdagen är inte entydig/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(2);
+    expect(navMock).not.toHaveBeenCalled();
+  });
+
+  it('does not save when the server booking days cannot be read', async () => {
+    vi.spyOn(firestore, 'getDocsFromServer').mockRejectedValueOnce(new Error('Serverläsningen misslyckades.'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setDistance('10');
+    await page.submit();
+    expect(await screen.findByText(/Kunde inte läsa aktuella bokningar från servern/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(0);
+    expect(navMock).not.toHaveBeenCalled();
+  });
+
+  it('checks multi-day bookings against server days missing from the local list', async () => {
+    const existing = buildExistingSingle(format(addDays(new Date(), 1), 'yyyy-MM-dd'));
+    await runTransaction(db, async transaction => {
+      transaction.set(doc(db, 'date-car-bookings', existing.id), firestoreDay(existing));
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.toggleMultiDay();
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setEndDate(format(addDays(new Date(), 2), 'yyyy-MM-dd'));
+    await page.setDistance('10');
+    await page.submit();
+    expect(await screen.findByText(/krockar/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(1);
+    expect(getCollectionDocs('recurrence')).toHaveLength(0);
+    expect(navMock).not.toHaveBeenCalled();
+  });
+
+  it('does not block a recurring series because of duplicates on an unrelated weekday', async () => {
+    const duplicateDay = addDays(new Date(), 1);
+    const selectedDay = addDays(new Date(), 2);
+    const existing = buildExistingSingle(format(duplicateDay, 'yyyy-MM-dd'));
+    await runTransaction(db, async transaction => {
+      transaction.set(doc(db, 'date-car-bookings', 'first'), firestoreDay(existing));
+      transaction.set(doc(db, 'date-car-bookings', 'second'), firestoreDay(existing));
+    });
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.toggleRecurring();
+    await page.selectRecurringDay((selectedDay.getDay() + 6) % 7);
+    await page.selectStart('10', '00');
+    await page.selectEnd('11', '00');
+    await page.setEndDate(format(addDays(new Date(), 7), 'yyyy-MM-dd'));
+    await page.setDistance('10');
+    await page.submit();
+    await waitFor(() => expect(navMock).toHaveBeenCalled());
+    expect(getCollectionDocs('recurrence')).toHaveLength(1);
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(3);
+  });
+
+  it('keeps a save pending across navigation and does not navigate back when it completes', async () => {
+    const original = firestore.runTransaction;
+    let finishCommit = () => {};
+    const pendingCommit = new Promise<void>(resolve => { finishCommit = resolve; });
+    vi.spyOn(firestore, 'runTransaction').mockImplementationOnce(async (database, callback) => {
+      await pendingCommit;
+      return original(database, callback);
+    });
+    const page = new BookTripPage();
+    const oldPage = render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setDistance('10');
+    await page.submit();
+    await waitFor(() => expect(firestore.runTransaction).toHaveBeenCalled());
+    oldPage.unmount();
+
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    expect(screen.getByRole('status').textContent).toContain('sparas fortfarande');
+    expect((screen.getByRole('button', { name: 'Boka resa' }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => { finishCommit(); });
+    expect(await screen.findByText(/Den tidigare bokningen har sparats/)).toBeTruthy();
+    expect(navMock).not.toHaveBeenCalled();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(1);
+  });
+
+  it('reports an uncertain save after leaving and returning to the editor', async () => {
+    let finishCommit = () => {};
+    const pendingCommit = new Promise<void>(resolve => { finishCommit = resolve; });
+    vi.spyOn(firestore, 'runTransaction').mockImplementationOnce(async () => {
+      await pendingCommit;
+      throw new Error('Network error');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const page = new BookTripPage();
+    const oldPage = render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setDistance('10');
+    await page.submit();
+    await waitFor(() => expect(firestore.runTransaction).toHaveBeenCalled());
+    oldPage.unmount();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await act(async () => { finishCommit(); });
+    expect(await screen.findByText(/Den tidigare sparningen kunde inte bekräftas/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(0);
+    expect(navMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['-1', '1.5', '2147483648'])('does not save invalid booking distance %s', async distance => {
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setDistance(distance);
+    await page.submit();
+    expect(await screen.findByText(/Distansen måste vara ett heltal/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(0);
+    expect(navMock).not.toHaveBeenCalled();
+  });
+
+  it('does not save an end time after 24:00', async () => {
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.selectStart('08', '00');
+    await page.selectEnd('24', '15');
+    await page.setDistance('10');
+    await page.submit();
+    expect(await screen.findByText(/Ange giltiga tider/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(0);
+  });
+
+  it('does not save a multi-day booking ending at 00:00 on its final day', async () => {
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    await page.toggleMultiDay();
+    await page.selectStart('08', '00');
+    await page.selectEnd('00', '00');
+    await page.setEndDate(format(addDays(new Date(), 1), 'yyyy-MM-dd'));
+    await page.setDistance('10');
+    await page.submit();
+    expect(await screen.findByText(/måste sluta efter 00:00/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(0);
+    expect(getCollectionDocs('recurrence')).toHaveLength(0);
+  });
+
+  it.each(['recurring', 'multi-day'])('does not save a %s series ending before or on its start date', async kind => {
+    const page = new BookTripPage();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    if (kind === 'recurring') {
+      await page.toggleRecurring();
+      await page.selectRecurringDay(0);
+    } else {
+      await page.toggleMultiDay();
+    }
+    await page.selectStart('08', '00');
+    await page.selectEnd('09', '00');
+    await page.setEndDate(format(new Date(), 'yyyy-MM-dd'));
+    await page.setDistance('10');
+    await page.submit();
+    expect(await screen.findByText(/Slutdatum måste vara efter startdatum/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')).toHaveLength(0);
+    expect(getCollectionDocs('recurrence')).toHaveLength(0);
   });
 
   it('creates a recurring booking across selected weekdays', async () => {
@@ -88,7 +329,7 @@ describe('BookTrip scenarios', () => {
     const existingDate = format(new Date(), 'yyyy-MM-dd');
     const existing = buildExistingSingle(existingDate);
     await runTransaction(db, async transaction => {
-      transaction.set(doc(db, 'date-car-bookings', existing.id), existing);
+      transaction.set(doc(db, 'date-car-bookings', existing.id), firestoreDay(existing));
     });
     pushBookingsState([existing]);
     const page = new BookTripPage();
@@ -106,7 +347,7 @@ describe('BookTrip scenarios', () => {
   it('does not erase a log link added after an ordinary booking was opened', async () => {
     const existing = buildExistingSingle(format(new Date(), 'yyyy-MM-dd'));
     await runTransaction(db, async transaction => {
-      transaction.set(doc(db, 'date-car-bookings', existing.id), existing);
+      transaction.set(doc(db, 'date-car-bookings', existing.id), firestoreDay(existing));
     });
     pushBookingsState([existing]);
     render(<Provider store={store}><MemoryRouter initialEntries={[{
@@ -146,7 +387,7 @@ describe('BookTrip scenarios', () => {
       transaction.set(doc(db, 'recurrence', 'series'), {
         isMultiDay: true, recurringStartDate: dates[0], recurringEndDate: dates[2], recurringDays: [],
       });
-      series.forEach(day => transaction.set(doc(db, 'date-car-bookings', day.id), day));
+      series.forEach(day => transaction.set(doc(db, 'date-car-bookings', day.id), firestoreDay(day)));
     });
     pushBookingsState(series);
     store.dispatch(setCarState({
@@ -239,8 +480,9 @@ describe('BookTrip scenarios', () => {
       transaction.set(doc(db, 'recurrence', 'weekly'), {
         isMultiDay: false, recurringStartDate: dates[0], recurringEndDate: dates[2], recurringDays: [0, 1, 2, 3, 4, 5, 6],
       });
+      transaction.set(doc(db, 'trips', 'chosen-trip'), { car: doc(db, 'cars', 'car1') });
       series.forEach(day => transaction.set(doc(db, 'date-car-bookings', day.id), {
-        ...day,
+        ...firestoreDay(day),
         bookings: day.bookings.map(b => ({
           ...b, ...(b.logged ? { logged: doc(db, 'trips', b.logged) } : {}),
         })),
@@ -269,6 +511,34 @@ describe('BookTrip scenarios', () => {
     expect(getCollectionDocs('recurrence')[0].recurringStartDate).toBe(dates[0]);
   });
 
+  it.each(['missing', 'wrong car'])('does not link a %s trip from stale trip data', async scenario => {
+    const date = format(addDays(new Date(), -1), 'yyyy-MM-dd');
+    const existing = buildExistingSingle(date);
+    await runTransaction(db, async transaction => {
+      transaction.set(doc(db, 'date-car-bookings', existing.id), firestoreDay(existing));
+      if (scenario === 'wrong car') {
+        transaction.set(doc(db, 'trips', 'chosen-trip'), { car: doc(db, 'cars', 'car2') });
+      }
+    });
+    pushBookingsState([existing]);
+    store.dispatch(setTrips([{
+      id: 'chosen-trip', car: { id: 'car1' }, byUser: { id: 'u1' }, users: [{ id: 'u1' }],
+      odo: 100, timestamp: 'test', distance: 5, cost: 5,
+    }]));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    render(<Provider store={store}><MemoryRouter initialEntries={[{
+      pathname: '/book-trip', state: { parent_id: existing.id, booking_id: 'b-existing' },
+    }]}><BookTrip /></MemoryRouter></Provider>);
+
+    await screen.findByRole('button', { name: 'Spara ändringar' });
+    await userEvent.click(screen.getByRole('combobox', { name: 'Koppla till loggad resa' }));
+    await userEvent.click(await screen.findByRole('option', { name: /100 - test/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Spara ändringar' }));
+    expect(await screen.findByText(/Den valda loggningen finns inte längre för bilen/)).toBeTruthy();
+    expect(getCollectionDocs('date-car-bookings')[0].bookings[0].logged).toBeUndefined();
+    expect(navMock).not.toHaveBeenCalled();
+  });
+
   it.each(['shortening', 'changing distance'])('protects a logged multi-day occurrence when %s', async operation => {
     const dates = [0, 1, 2].map(day => format(addDays(new Date(), day), 'yyyy-MM-dd'));
     const series: DateCarBooking[] = dates.map((date, index) => ({
@@ -285,7 +555,7 @@ describe('BookTrip scenarios', () => {
         isMultiDay: true, recurringStartDate: dates[0], recurringEndDate: dates[2], recurringDays: [],
       });
       series.forEach(day => transaction.set(doc(db, 'date-car-bookings', day.id), {
-        ...day, bookings: day.bookings.map(b => ({
+        ...firestoreDay(day), bookings: day.bookings.map(b => ({
           ...b, ...(b.logged ? { logged: doc(db, 'trips', b.logged) } : {}),
         })),
       }));
@@ -326,8 +596,9 @@ describe('BookTrip scenarios', () => {
       transaction.set(doc(db, 'recurrence', 'multi-link'), {
         isMultiDay: true, recurringStartDate: dates[0], recurringEndDate: dates[2], recurringDays: [],
       });
+      transaction.set(doc(db, 'trips', 'existing-trip'), { car: doc(db, 'cars', 'car1') });
       series.forEach((day, index) => transaction.set(doc(db, 'date-car-bookings', day.id), {
-        ...day, bookings: day.bookings.map(b => ({
+        ...firestoreDay(day), bookings: day.bookings.map(b => ({
           ...b, ...(b.logged ? { logged: doc(db, 'trips', b.logged) } : {}),
           ...(index === 0 ? { preservedField: 'keep' } : {}),
         })),
@@ -376,7 +647,7 @@ describe('BookTrip scenarios', () => {
     let finishCommit: () => void = () => {};
     const pendingCommit = new Promise<void>(resolve => { finishCommit = resolve; });
     vi.spyOn(firestore, 'runTransaction').mockImplementationOnce(async (_db, callback) => {
-      const transaction = { set: vi.fn() } as unknown as Transaction;
+      const transaction = { get: firestore.getDoc, set: vi.fn() } as unknown as Transaction;
       const result = await callback(transaction);
       await pendingCommit;
       return result;
@@ -399,7 +670,7 @@ describe('BookTrip scenarios', () => {
     vi.stubEnv('VITE_BOOKING_DIAGNOSTICS', 'true');
     const existing = buildExistingSingle(format(new Date(), 'yyyy-MM-dd'));
     await runTransaction(db, async transaction => {
-      transaction.set(doc(db, 'date-car-bookings', existing.id), existing);
+      transaction.set(doc(db, 'date-car-bookings', existing.id), firestoreDay(existing));
     });
     pushBookingsState([existing]);
     render(<Provider store={store}><MemoryRouter initialEntries={[{ pathname: '/book-trip', state: { parent_id: existing.id, booking_id: 'b-existing' } }]}><BookTrip /></MemoryRouter></Provider>);

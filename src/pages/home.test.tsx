@@ -13,6 +13,7 @@ vi.mock('@/components/theme-context', () => ({
 }));
 vi.mock('@/components/help-dialog', () => ({ default: () => null }));
 vi.mock('@/components/ui/car-pool-csv-export', () => ({ default: () => null }));
+vi.mock('@/components/app-update-notice', () => ({ AppUpdateNotice: () => null }));
 
 afterEach(() => {
   cleanup();

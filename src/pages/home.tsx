@@ -19,6 +19,7 @@ import type {AppStore, Booking, Car} from '@/store';
 import { db } from '@/db/firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { BookingDiagnosticsPanel } from '@/components/booking-diagnostics-panel';
+import { AppUpdateNotice } from '@/components/app-update-notice';
 
 interface BookingCar extends Booking {
   car: Car;
@@ -221,6 +222,8 @@ export const HomePage = () => {
   return (
     <div className="min-h-screen bg-background p-8">
       <div className="max-w-2xl mx-auto space-y-4">
+
+        <AppUpdateNotice />
 
         {!userLoading && !bookingsLoading && (
           <>

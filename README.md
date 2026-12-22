@@ -61,6 +61,13 @@ Run tests:
 Build the app for deployment:
 `npm run build`
 
+Each build creates a unique version ID, embedded in the app and written to
+`version.json`. On the home page, the app checks that file when opened, when
+returning to the foreground and periodically while active. A new version is
+installed only when the user chooses to reload. Existing clients without this
+check must first be reloaded manually. Hosting must not cache `version.json` or
+the home page HTML; the Firebase Hosting configuration supplies these headers.
+
 Deploy to preview channel:
 `npx firebase hosting:channel:deploy <preview_name>`
 
@@ -75,6 +82,19 @@ latest logged booking for that car within the previous 14 days through today.
 Multi-day bookings count once, on their final day. The trip and its booking
 links are saved in one transaction; incomplete or conflicting series must be
 resolved before logging.
+
+Booking input rejects invalid times, series date ranges and distances that the
+PostgreSQL sync cannot import. Before creating or moving a booking, the app
+reads the affected days from the server and checks existing documents inside
+the transaction. New day documents use a stable car/date ID so updated clients
+contend on the same document. A pending save remains visible and blocks another
+save when navigating within the same app session; an interrupted or uncertain
+save should still be checked in the booking overview before retrying.
+
+Older clients do not use the stable ID and can still create duplicate day
+documents if they race with another client. Current duplicate days block the
+PostgreSQL sync. A manually selected trip is checked before linking, but
+concurrent trip deletion and linking still require additional coordination.
 
 Deploy to production:
 `npx firebase deploy`

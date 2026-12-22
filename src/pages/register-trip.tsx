@@ -69,9 +69,12 @@ export function RegisterTrip() {
 
   useEffect(() => {
     COST_PER_KM = data.cost_per_km;
+  }, [data.cost_per_km]);
+
+  useEffect(() => {
     // TODO: This should just be set once when user logs on.
     dispatch(setSelectedUsers([user.user_id]));
-  }, [dispatch, users.length, user.user_id]);
+  }, [dispatch, user.user_id]);
 
   useEffect(() => {
     const handleOnlineStatus = () => {
@@ -96,7 +99,6 @@ export function RegisterTrip() {
     if (location.state && location.state.booking) {
        const booking = location.state.booking;
        dispatch(setSelectedCar(booking.car.id));
-       dispatch(setSelectedUsers(booking.users.map(u => u.id)));
     }
   }, [location.state]);
 
@@ -114,6 +116,9 @@ export function RegisterTrip() {
       initialBookingCar.current = null;
     }
     if (!selectedCar) {
+      if (suggestedBookingKey.current && !isEditMode) {
+        dispatch(setSelectedUsers([user.user_id]));
+      }
       suggestedBookingKey.current = null;
       clearConnectedBooking();
       setBookingSelectionLoading(false);
@@ -146,10 +151,14 @@ export function RegisterTrip() {
         const recurrences: Record<string, BookingRecurrence> = Object.fromEntries(entries);
         const chosen = selectBookingToLog(bookings, selectedCar, recurrences, new Date());
         if (!active) return;
-        const key = chosen ? `${chosen.parent_id}:${chosen.id}` : null;
+        const key = chosen
+          ? `${user.user_id}:${selectedCar}:${chosen.parent_id}:${chosen.id}`
+          : `${user.user_id}:${selectedCar}:none`;
         if (key !== suggestedBookingKey.current) {
           setIsConnectedBooking(Boolean(chosen));
-          if (chosen && location.state?.booking) dispatch(setSelectedUsers(chosen.users.map(u => u.id)));
+          if (!isEditMode) {
+            dispatch(setSelectedUsers(chosen ? chosen.users.map(u => u.id) : [user.user_id]));
+          }
         }
         suggestedBookingKey.current = key;
         setConnectedBooking(chosen);
@@ -158,6 +167,7 @@ export function RegisterTrip() {
         if (!active) return;
         suggestedBookingKey.current = null;
         clearConnectedBooking();
+        if (!isEditMode) dispatch(setSelectedUsers([user.user_id]));
         setBookingSelectionError('Kunde inte avgöra vilken bokning som ska loggas. Försök igen genom att ladda om sidan.');
       } finally {
         if (active) setBookingSelectionLoading(false);
@@ -165,7 +175,7 @@ export function RegisterTrip() {
     };
     void loadSuggestion();
     return () => { active = false; };
-  }, [selectedCar, bookings, bookingsLoading, location.state, dispatch]);
+  }, [selectedCar, bookings, bookingsLoading, isEditMode, dispatch, user.user_id]);
 
   useEffect(() => {
     if (selectedCar) {
@@ -258,7 +268,9 @@ export function RegisterTrip() {
     } else {
       setLastOdometer(lastTrip?.odo.toString() || '');
       resetAllFields(lastTrip?.odo.toString() || '');
-      dispatch(setSelectedUsers([user.user_id]));
+      dispatch(setSelectedUsers(isConnectedBooking && connectedBooking
+        ? connectedBooking.users.map(u => u.id)
+        : [user.user_id]));
     }
   };
 
@@ -319,6 +331,13 @@ export function RegisterTrip() {
       return;
     }
 
+    const odometer = Number(newOdometer);
+    if (!Number.isInteger(odometer) || odometer < 0 || odometer > 2147483647 ||
+        !Number.isInteger(tripDistance) || !Number.isFinite(Number(cost))) {
+      setErrorMessage('Mätarställning och sträcka måste vara giltiga heltal och kostnaden ett giltigt tal.');
+      return;
+    }
+
     const selUserObjs = getSelectedUserObjects();
     const userCommentMandatory = selUserObjs.find(user => user.commentMandatory === true);
     if (comment === "" && userCommentMandatory) {
@@ -351,7 +370,7 @@ export function RegisterTrip() {
       const tripData = {
         car: carRef,
         users: userRefs,
-        odo: Number(newOdometer),
+        odo: odometer,
         distance: tripDistance,
         cost: Number(cost),
         comment: comment,
@@ -451,7 +470,7 @@ export function RegisterTrip() {
                   const value = e.target.value;
                   if (value === '') {
                     resetAllFields(lastOdometer);
-                  } else if (parseInt(value) <= 9999) {
+                  } else if (/^\d{1,4}$/.test(value)) {
                     handleOdometerChange(value);
                   }
                 }}
@@ -515,6 +534,9 @@ export function RegisterTrip() {
                   onCheckedChange={(state) => {
                     if (state !== 'indeterminate') {
                       setIsConnectedBooking(state);
+                      dispatch(setSelectedUsers(state
+                        ? connectedBooking.users.map(u => u.id)
+                        : [user.user_id]));
                     }
                   }}
                   disabled={isProcessing}

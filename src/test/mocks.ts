@@ -47,6 +47,15 @@ vi.mock('firebase/firestore', () => {
   const refEqual = (a: DocRef, b: DocRef) => a.collection === b.collection && a.id === b.id;
   const getDoc = async (ref: DocRef) => { const coll = ensureCollection(ref.collection); const data = coll.get(ref.id); return { exists: () => data !== undefined, data: () => data, id: ref.id, ref }; };
   const getDocFromCache = getDoc;
+  const where = (field: string, operator: string, value: string) => ({ field, operator, value });
+  const query = (coll: CollectionRef, ...constraints: ReturnType<typeof where>[]) => ({ coll, constraints });
+  const getDocsFromServer = async (q: ReturnType<typeof query>) => ({
+    docs: Array.from(ensureCollection(q.coll.name).entries())
+      .filter(([, data]) => q.constraints.every(({ field, operator, value }) =>
+        operator === '>=' ? data[field] >= value :
+          operator === '<=' ? data[field] <= value : data[field] === value))
+      .map(([id, data]) => ({ id, ref: doc(q.coll, id), data: () => data })),
+  });
   const updateDoc = async (ref: DocRef, data: any) => {
     const coll = ensureCollection(ref.collection);
     if (!coll.has(ref.id)) throw new Error('Document does not exist');
@@ -64,5 +73,5 @@ vi.mock('firebase/firestore', () => {
           w();
       } return result;
   };
-  return { collection, doc, refEqual, serverTimestamp, getDoc, getDocFromCache, updateDoc, runTransaction };
+  return { collection, doc, refEqual, serverTimestamp, getDoc, getDocFromCache, getDocsFromServer, query, where, updateDoc, runTransaction };
 });

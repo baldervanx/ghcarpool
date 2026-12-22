@@ -1,4 +1,4 @@
-import React, {useEffect, useState, useMemo} from 'react';
+import React, {useEffect, useState, useMemo, useRef} from 'react';
 import {useLocation, useNavigate} from 'react-router-dom';
 import {db} from '@/db/firebase';
 import {
@@ -8,9 +8,13 @@ import {
   DocumentReference,
   DocumentSnapshot,
   getDoc,
+  getDocsFromServer,
+  query,
+  refEqual,
   runTransaction,
   serverTimestamp,
-  Transaction
+  Transaction,
+  where,
 } from 'firebase/firestore';
 import {Card} from '@/components/ui/card';
 import {Button} from '@/components/ui/button';
@@ -29,6 +33,15 @@ import ConfirmationDialog from '@/components/confirmation-dialog';
 import {TimeSelector} from "@/components/time-selector";
 import {DestinationSelector} from "@/components/destination-selector";
 import { startBookingTrace, type BookingTrace } from '@/lib/booking-diagnostics';
+
+type BookingSaveStatus = { pending: boolean; notice: string | null };
+let bookingSaveStatus: BookingSaveStatus = { pending: false, notice: null };
+const bookingSaveListeners = new Set<(status: BookingSaveStatus) => void>();
+
+function setBookingSaveStatus(status: BookingSaveStatus) {
+  bookingSaveStatus = status;
+  bookingSaveListeners.forEach(listener => listener(status));
+}
 
 async function runBookingTransaction<T>(trace: BookingTrace, callback: (transaction: Transaction) => Promise<T>): Promise<T> {
   trace.log('Transaktion startar');
@@ -97,6 +110,8 @@ const BookTrip = () => {
     onCancel: null
   });
   const [isComitting, setIsComitting] = useState(false);
+  const [saveStatus, setSaveStatus] = useState(bookingSaveStatus);
+  const mounted = useRef(false);
   const [bookingToSwap, setBookingToSwap] = useState<Booking>(null);
   const [selectedTrip, setSelectedTrip] = useState<string>(null);
   const [editSource, setEditSource] = useState<{
@@ -111,6 +126,16 @@ const BookTrip = () => {
     : null;
 
   const today = format(new Date(), 'yyyy-MM-dd');
+
+  useEffect(() => {
+    mounted.current = true;
+    bookingSaveListeners.add(setSaveStatus);
+    setSaveStatus(bookingSaveStatus);
+    return () => {
+      mounted.current = false;
+      bookingSaveListeners.delete(setSaveStatus);
+    };
+  }, []);
 
   // Filter trips for current car
   const relevantTrips = useMemo(() => {
@@ -299,6 +324,42 @@ const BookTrip = () => {
     return index >= 0 ? index : 6;
   };
 
+  const validateSelectedTrip = async (transaction: Transaction, trace: BookingTrace) => {
+    if (!selectedTrip) return;
+    const snapshot = await readBookingDocument(transaction, doc(db, 'trips', selectedTrip), trace, 'Loggad resa');
+    if (!snapshot.exists() || !snapshot.data().car || !refEqual(snapshot.data().car, doc(db, 'cars', selectedCar))) {
+      throw new Error('Den valda loggningen finns inte längre för bilen. Ladda om sidan.');
+    }
+  };
+
+  const loadBookingDays = async (start: string, end: string, trace: BookingTrace, wantedDates?: Set<string>) => {
+    trace.log('Bokningsdagar: serverläsning startar');
+    const snapshot = await getDocsFromServer(query(
+      collection(db, 'date-car-bookings'),
+      where('date', '>=', start),
+      where('date', '<=', end),
+    )).catch(error => {
+      trace.error('Bokningsdagar: serverläsning misslyckades', error);
+      console.error('Error reading booking days from server:', error);
+      throw new Error('Kunde inte läsa aktuella bokningar från servern. Kontrollera anslutningen och försök igen.');
+    });
+    const carRef = doc(db, 'cars', selectedCar);
+    const days = new Map<string, DocumentReference>();
+    for (const day of snapshot.docs) {
+      const data = day.data();
+      if (data.car?.id !== selectedCar || (wantedDates && !wantedDates.has(data.date))) continue;
+      if (!refEqual(data.car, carRef) || days.has(data.date)) {
+        throw new Error('Bokningsdagen är inte entydig. Kontrollera bokningsöversikten innan du försöker igen.');
+      }
+      days.set(data.date, day.ref);
+    }
+    trace.log('Bokningsdagar: serverläsning klar');
+    return days;
+  };
+
+  const newBookingDayRef = (date: string) =>
+    doc(db, 'date-car-bookings', `dcb_${date}_${encodeURIComponent(selectedCar)}`);
+
   const createOrUpdateBookings = async (trace: BookingTrace) => {
     if (!isRecurring && !isMultiDay) {
       return await createSingleBooking(bookingStartTime, bookingEndTime, distance, trace);
@@ -316,6 +377,7 @@ const BookTrip = () => {
           if ((current.logged?.id || null) !== (editSource?.booking.logged || null)) {
             throw new Error('Bokningens loggkoppling har ändrats. Ladda om sidan.');
           }
+          await validateSelectedTrip(transaction, trace);
           const updatedBookings = currentBookings.map(b => {
             if (b.id !== existingBooking) return b;
             const { logged, ...rest } = b;
@@ -330,6 +392,14 @@ const BookTrip = () => {
       const start = new Date(bookingDate);
       const end = new Date(recurringEndDate);
       const numDays = differenceInCalendarDays(end, start);
+      const wantedDates = new Set<string>();
+      for (let dayOffset = 0; dayOffset <= numDays; dayOffset++) {
+        const date = addDays(start, dayOffset);
+        if (isMultiDay || recurringDays.includes(dayToIndex(date))) {
+          wantedDates.add(format(date, 'yyyy-MM-dd'));
+        }
+      }
+      const serverDays = await loadBookingDays(bookingDate, recurringEndDate, trace, wantedDates);
 
       const bookingValidations = [];
 
@@ -356,16 +426,13 @@ const BookTrip = () => {
           }
 
           const dateStr = format(currentDate, 'yyyy-MM-dd');
-          const dateBookings = bookings.find(b =>
-              b.car.id === selectedCar && b.date === dateStr
-          );
-
           bookingValidations.push({
             date: dateStr,
             startTime,
             endTime,
             distance: dist,
-            docRef: dateBookings ? doc(db, 'date-car-bookings', dateBookings.id) : null,
+            docRef: serverDays.get(dateStr) || newBookingDayRef(dateStr),
+            existed: serverDays.has(dateStr),
           });
         }
       }
@@ -373,17 +440,23 @@ const BookTrip = () => {
       return await runBookingTransaction(trace, async (transaction) => {
         // Check all dates for conflicts within the transaction
         for (const validation of bookingValidations) {
-          if (validation.docRef) {
-            const dateBookingsDoc = await readBookingDocument<DateCarBooking, DocumentData>(transaction, validation.docRef, trace, 'Bokningsdag');
-            if (dateBookingsDoc.exists()) {
-              const bookingsFromDb = dateBookingsDoc.data().bookings;
-              validation.bookings = bookingsFromDb;
-              const newBooking = {
-                startTime: timeToNumber(validation.startTime),
-                endTime: timeToNumber(validation.endTime)
-              };
-              checkBookingOverlapping(bookingsFromDb, newBooking, existingBooking, recurrenceId, validation.date);
+          const dateBookingsDoc = await readBookingDocument<DocumentData, DocumentData>(transaction, validation.docRef, trace, 'Bokningsdag');
+          if (validation.existed && !dateBookingsDoc.exists()) {
+            throw new Error('Bokningsdagen har ändrats. Ladda om sidan och försök igen.');
+          }
+          validation.bookings = undefined;
+          if (dateBookingsDoc.exists()) {
+            const data = dateBookingsDoc.data();
+            if (data.date !== validation.date || !refEqual(data.car, doc(db, 'cars', selectedCar))) {
+              throw new Error('Bokningsdagen har ändrats. Ladda om sidan och försök igen.');
             }
+            const bookingsFromDb = data.bookings;
+            validation.bookings = bookingsFromDb;
+            const newBooking = {
+              startTime: timeToNumber(validation.startTime),
+              endTime: timeToNumber(validation.endTime)
+            };
+            checkBookingOverlapping(bookingsFromDb, newBooking, existingBooking, recurrenceId, validation.date);
           }
         }
 
@@ -393,6 +466,7 @@ const BookTrip = () => {
         if (recurrenceId) {
           allRecurrenceBookings = await getAllRecurrenceBookings(transaction, trace);
         }
+        await validateSelectedTrip(transaction, trace);
 
         // Create or update the recurrence document (writes begin after all reads completed)
         let recurrenceRef: DocumentReference<DocumentData, DocumentData>;
@@ -462,9 +536,8 @@ const BookTrip = () => {
 
             transaction.update(bookingData.docRef, {bookings: updatedBookings});
           } else {
-            const newDateBookingRef = doc(collection(db, 'date-car-bookings'));
             const carRef = doc(db, 'cars', selectedCar);
-            transaction.set(newDateBookingRef, {
+            transaction.set(bookingData.docRef, {
               date: bookingData.date,
               car: carRef,
               bookings: [newBooking]
@@ -501,18 +574,27 @@ const BookTrip = () => {
     let movingBooking = storedDateCarBooking &&
         (storedDateCarBooking.car.id != selectedCar || storedDateCarBooking.date !== bookingDate);
     let sourceDateBooking = storedDateCarBooking;
-    let targetDateBooking = storedDateCarBooking;
-    if (!targetDateBooking || movingBooking) {
-      targetDateBooking = bookings.find(dcb =>
-          dcb.car.id === selectedCar && dcb.date === bookingDate
-      );
-    }
 
     try {
+      const serverDays = await loadBookingDays(bookingDate, bookingDate, trace);
+      const targetRef = serverDays.get(bookingDate) || newBookingDayRef(bookingDate);
+      if (isEditing && !movingBooking && targetRef.id !== storedDateCarBooking.id) {
+        throw new Error('Bokningsdagen har ändrats. Ladda om sidan och försök igen.');
+      }
       return await runBookingTransaction(trace, async (transaction) => {
         // Fetching these docs within the transaction, to both read and update within the transaction.
-        const targetDateBookingsDoc = targetDateBooking ? await readBookingDocument(transaction, doc(db, 'date-car-bookings', targetDateBooking.id), trace, 'Måldag') : undefined;
+        const targetDateBookingsDoc = await readBookingDocument(transaction, targetRef, trace, 'Måldag');
         let sourceDateBookingsDoc = (movingBooking || bookingToSwap) ? await readBookingDocument(transaction, doc(db, 'date-car-bookings', sourceDateBooking.id), trace, 'Ursprungsdag') : undefined;
+        await validateSelectedTrip(transaction, trace);
+
+        if (serverDays.has(bookingDate) && !targetDateBookingsDoc.exists()) {
+          throw new Error('Bokningsdagen har ändrats. Ladda om sidan och försök igen.');
+        }
+        if (targetDateBookingsDoc.exists() &&
+            (targetDateBookingsDoc.data().date !== bookingDate ||
+             !refEqual(targetDateBookingsDoc.data().car, doc(db, 'cars', selectedCar)))) {
+          throw new Error('Bokningsdagen har ändrats. Ladda om sidan och försök igen.');
+        }
 
         if (isEditing) {
           const sourceSnapshot = movingBooking || bookingToSwap ? sourceDateBookingsDoc : targetDateBookingsDoc;
@@ -535,7 +617,7 @@ const BookTrip = () => {
           ...(selectedTrip && { logged: doc(db, 'trips', selectedTrip) })
         };
 
-        if (targetDateBookingsDoc?.exists()) {
+        if (targetDateBookingsDoc.exists()) {
           let existingBookings: Booking[] = targetDateBookingsDoc.data().bookings;
           // The swapped booking must be removed from target bookings before checking the overlap
           if (bookingToSwap) {
@@ -559,8 +641,7 @@ const BookTrip = () => {
         } else {
           // Create new document
           const carRef = doc(db, 'cars', selectedCar);
-          const newDateBookingRef = doc(collection(db, 'date-car-bookings'));
-          transaction.set(newDateBookingRef, {
+          transaction.set(targetRef, {
             date: bookingDate,
             car: carRef,
             bookings: [newBooking]
@@ -745,8 +826,26 @@ const BookTrip = () => {
     const distanceReq = isDistanceRequired();
     if (!selectedCar || selectedUsers.length === 0 || !bookingDate || !bookingStartTime || !bookingEndTime || (!distance && distanceReq)) {
       validations.push({ type: 'error', message: `Vänligen fyll i alla obligatoriska fält: bil, användare, datum, start- och sluttid${distanceReq?", samt distans":""}.` });
-    } else if (!isMultiDay && bookingStartTime >= bookingEndTime) {
-      validations.push({ type: 'error', message: 'Sluttid måste vara större än starttid' });
+    } else {
+      const validTime = (time: string, allowMidnight: boolean) => {
+        const match = /^(\d{2}):(\d{2})$/.exec(time);
+        if (!match) return false;
+        const hours = Number(match[1]);
+        const minutes = Number(match[2]);
+        return minutes < 60 && (hours < 24 || (allowMidnight && hours === 24 && minutes === 0));
+      };
+      if (!validTime(bookingStartTime, false) || !validTime(bookingEndTime, true)) {
+        validations.push({ type: 'error', message: 'Ange giltiga tider. Efter 24:00 får inga minuter anges.' });
+      } else if (!isMultiDay && bookingStartTime >= bookingEndTime) {
+        validations.push({ type: 'error', message: 'Sluttid måste vara större än starttid' });
+      } else if (isMultiDay && bookingEndTime === '00:00') {
+        validations.push({ type: 'error', message: 'En flerdagarsbokning måste sluta efter 00:00 på slutdagen.' });
+      }
+    }
+
+    if (distance !== '' &&
+        (!Number.isInteger(Number(distance)) || Number(distance) < 0 || Number(distance) > 2147483647)) {
+      validations.push({ type: 'error', message: 'Distansen måste vara ett heltal mellan 0 och 2147483647 km.' });
     }
 
     if (isRecurring && (!recurringEndDate || recurringDays.length === 0)) {
@@ -757,12 +856,21 @@ const BookTrip = () => {
       validations.push({ type: 'error', message: 'Välj slutdatum för flerdags bokning' });
     }
 
+    if ((isRecurring || isMultiDay) && bookingDate && recurringEndDate && recurringEndDate <= bookingDate) {
+      validations.push({ type: 'error', message: 'Slutdatum måste vara efter startdatum.' });
+    }
+
     setAlerts(validations);
     return validations.length === 0;
   }
 
   const handleBooking = async () => {
+    if (bookingSaveStatus.pending) {
+      setAlerts([{type: 'error', message: 'En bokning sparas redan. Vänta tills den är klar.'}]);
+      return;
+    }
     const trace = startBookingTrace(isEditing ? 'Ändring' : 'Bokning');
+    setBookingSaveStatus({pending: true, notice: null});
     try {
       setIsComitting(true);
       trace.log('Validering och eventuell bekräftelse startar');
@@ -772,16 +880,29 @@ const BookTrip = () => {
       }
       trace.log('Validering och eventuell bekräftelse klar');
 
-      if (await createOrUpdateBookings(trace)) {
-        // Navigate to the page where the first booking appears
+      const saved = await createOrUpdateBookings(trace);
+      if (saved && mounted.current) {
         navigate('/booking-overview', {state: {date: new Date(bookingDate)}});
+      } else if (!mounted.current) {
+        setBookingSaveStatus({
+          pending: true,
+          notice: saved ? 'Den tidigare bokningen har sparats. Kontrollera bokningsöversikten.'
+            : 'Den tidigare sparningen kunde inte bekräftas. Kontrollera bokningsöversikten innan du försöker igen.',
+        });
       }
     } catch (error) {
       trace.error('Bokning misslyckades', error);
       console.error('Error saving booking:', error);
       setAlerts([{ type: 'error', message: 'Ett fel uppstod när bokningen skulle sparas' }]);
+      if (!mounted.current) {
+        setBookingSaveStatus({
+          pending: true,
+          notice: 'Den tidigare sparningen kunde inte bekräftas. Kontrollera bokningsöversikten innan du försöker igen.',
+        });
+      }
     } finally {
       setIsComitting(false);
+      setBookingSaveStatus({pending: false, notice: bookingSaveStatus.notice});
     }
   };
 
@@ -1082,12 +1203,19 @@ const BookTrip = () => {
              </div>
            )}
 
+          {saveStatus.pending && (
+            <p role="status">
+              {isComitting ? 'Bokningen sparas.' : 'En bokning sparas fortfarande.'} Vänta tills den är klar.
+              Om det dröjer, ladda om och kontrollera bokningsöversikten innan du försöker igen.
+            </p>
+          )}
+          {saveStatus.notice && <p role="status">{saveStatus.notice}</p>}
           <Button
               className="w-full"
               onClick={handleBooking}
-              disabled={isComitting || !selectedCar || selectedUsers.length === 0 || !bookingStartTime || !bookingEndTime || (!distance && isDistanceRequired())}
+              disabled={isComitting || saveStatus.pending || !selectedCar || selectedUsers.length === 0 || !bookingStartTime || !bookingEndTime || (!distance && isDistanceRequired())}
           >
-            {isEditing ? 'Spara ändringar' : 'Boka resa'}
+            {isComitting ? 'Sparar ...' : isEditing ? 'Spara ändringar' : 'Boka resa'}
           </Button>
 
           {isEditing && isRecurring && (

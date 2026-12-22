@@ -31,6 +31,9 @@ Select project:
 
 ## Starting development environment
 
+The Firestore emulator requires Java 25 or later. When running Firebase CLI in
+WSL, Java must be installed and available in WSL as well.
+
 Emulator for the database:
 `npx firebase emulators:start --import ./emulated_database --export-on-exit`
 

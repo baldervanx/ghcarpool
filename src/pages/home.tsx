@@ -386,7 +386,7 @@ export const HomePage = () => {
         )}
 
         <HelpDialog />
-        <BookingDiagnosticsPanel />
+        {user.isAdmin && <BookingDiagnosticsPanel />}
       </div>
     </div>
   );

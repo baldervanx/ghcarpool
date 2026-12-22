@@ -2,7 +2,7 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Provider } from 'react-redux';
 import { MemoryRouter } from 'react-router-dom';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import store, { setAuthState, setBookings, setCarState, setSelectedUsers, setUsers, DateCarBooking, Booking } from '@/store';
 import BookTrip from './book-trip';
@@ -96,6 +96,106 @@ describe('BookTrip scenarios', () => {
     const updated = docs[0].bookings.find((b: Booking) => b.id === 'b-existing');
     expect(updated).toBeTruthy(); expect(updated!.endTime).toBe(600); expect(updated!.distance).toBe(15);
   });
+
+  it('loads the whole multi-day booking for its own car before allowing edits', async () => {
+    const dates = [0, 1, 2].map(day => format(addDays(new Date(), day), 'yyyy-MM-dd'));
+    const series: DateCarBooking[] = dates.map((date, index) => ({
+      id: `day-${index}`,
+      date,
+      car: { id: 'car1' },
+      bookings: [{
+        id: `booking-${index}`,
+        users: [{ id: 'u1' }],
+        byUser: { id: 'u1' },
+        startTime: index === 0 ? 510 : 0,
+        endTime: index === 2 ? 645 : 1440,
+        distance: index === 2 ? 85 : 0,
+        destination: 'X',
+        recurrenceId: 'series',
+      }],
+    }));
+    await runTransaction(db, async transaction => {
+      transaction.set(doc(db, 'recurrence', 'series'), {
+        isMultiDay: true, recurringStartDate: dates[0], recurringEndDate: dates[2], recurringDays: [],
+      });
+      series.forEach(day => transaction.set(doc(db, 'date-car-bookings', day.id), day));
+    });
+    pushBookingsState(series);
+    store.dispatch(setCarState({
+      cars: [
+        { id: 'car1', name: 'Car 1', range: 100, order: 1, hasLog: false },
+        { id: 'car2', name: 'Car 2', range: 100, order: 2, hasLog: false },
+      ],
+      selectedCar: 'car2',
+    }));
+
+    const getDoc = firestore.getDoc;
+    let finishRead = () => {};
+    vi.spyOn(firestore, 'getDoc').mockImplementationOnce(ref => new Promise(resolve => {
+      finishRead = () => { void getDoc(ref).then(resolve); };
+    }));
+    render(<Provider store={store}><MemoryRouter initialEntries={[{
+      pathname: '/book-trip', state: { parent_id: 'day-1', booking_id: 'booking-1' },
+    }]}><BookTrip /></MemoryRouter></Provider>);
+
+    expect(screen.getByRole('status').textContent).toContain('Laddar bokning');
+    expect(screen.queryByRole('button', { name: /Spara ändringar|Radera bokning/ })).toBeNull();
+    await act(async () => { finishRead(); });
+    await screen.findByRole('button', { name: 'Spara ändringar' });
+    expect((screen.getByRole('spinbutton') as HTMLInputElement).value).toBe('85');
+    expect(document.querySelector('button[name="Starttid-hour"]')?.textContent).toContain('08');
+    expect(document.querySelector('button[name="Starttid-minute"]')?.textContent).toContain('30');
+    expect(document.querySelector('button[name="Sluttid-hour"]')?.textContent).toContain('10');
+    expect(document.querySelector('button[name="Sluttid-minute"]')?.textContent).toContain('45');
+    expect((document.querySelectorAll('input[type="date"]')[0] as HTMLInputElement).value).toBe(dates[0]);
+    expect((document.querySelectorAll('input[type="date"]')[1] as HTMLInputElement).value).toBe(dates[2]);
+
+    const page = new BookTripPage();
+    await page.setDistance('90');
+    act(() => pushBookingsState([...series]));
+    expect((screen.getByRole('spinbutton') as HTMLInputElement).value).toBe('90');
+    await page.submit();
+    await waitFor(() => expect(navMock).toHaveBeenCalled());
+    const saved = getCollectionDocs('date-car-bookings');
+    expect(saved.find(day => day.date === dates[0])?.bookings[0].startTime).toBe(510);
+    expect(saved.find(day => day.date === dates[2])?.bookings[0]).toMatchObject({ endTime: 645, distance: 90 });
+  });
+
+  it.each(['missing-middle', 'missing-recurrence', 'read-error'])(
+    'does not allow modifying an incompletely loaded series (%s)',
+    async scenario => {
+      const dates = [0, 1, 2].map(day => format(addDays(new Date(), day), 'yyyy-MM-dd'));
+      const series: DateCarBooking[] = [0, 2].map(index => ({
+        id: `day-${index}`, date: dates[index], car: { id: 'car1' },
+        bookings: [{
+          id: `booking-${index}`, users: [{ id: 'u1' }], byUser: { id: 'u1' },
+          startTime: 480, endTime: 540, distance: 5, destination: '', recurrenceId: 'series',
+        }],
+      }));
+      if (scenario !== 'missing-recurrence') {
+        await runTransaction(db, async transaction => {
+          transaction.set(doc(db, 'recurrence', 'series'), {
+            isMultiDay: true, recurringStartDate: dates[0], recurringEndDate: dates[2],
+          });
+        });
+      }
+      if (scenario === 'read-error') {
+        vi.spyOn(firestore, 'getDoc').mockRejectedValueOnce(new Error('Nätverksfel'));
+      }
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      pushBookingsState(series);
+      render(<Provider store={store}><MemoryRouter initialEntries={[{
+        pathname: '/book-trip', state: { parent_id: 'day-0', booking_id: 'booking-0' },
+      }]}><BookTrip /></MemoryRouter></Provider>);
+
+      expect((await screen.findByRole('alert')).textContent).toContain(
+        scenario === 'missing-middle' ? 'Hela flerdagarsbokningen' :
+          scenario === 'missing-recurrence' ? 'Bokningsserien saknas' : 'Nätverksfel',
+      );
+      expect(screen.queryByRole('button', { name: /Spara ändringar|Radera bokning/ })).toBeNull();
+      expect(screen.getByRole('button', { name: 'Tillbaka' })).toBeTruthy();
+    },
+  );
 
   it('records booking transaction phases when diagnostics are enabled', async () => {
     vi.stubEnv('VITE_BOOKING_DIAGNOSTICS', 'true');

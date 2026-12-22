@@ -59,7 +59,7 @@ Deploy to preview channel:
 `npx firebase hosting:channel:deploy <preview_name>`
 
 For booking diagnostics in a preview, build with `VITE_BOOKING_DIAGNOSTICS=true`.
-The expandable panel at the bottom of the home page records transaction attempts,
+The expandable panel for administrators at the bottom of the home page shows transaction attempts,
 document-read phases, booking snapshots and overview updates. The latest 1,000
 events are stored locally without booking contents or IDs; storage failures are
 shown in the panel. Preview bookings still use the real Firebase project.

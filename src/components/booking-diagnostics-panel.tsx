@@ -31,7 +31,7 @@ export function BookingDiagnosticsPanel() {
 
   return (
     <Accordion type="single" collapsible value={open} onValueChange={setOpen}>
-      <AccordionItem value="booking-diagnostics" className="rounded border px-3">
+      <AccordionItem value="booking-diagnostics">
         <AccordionTrigger>
           <span>Bokningsdiagnostik{persistenceWarning ? ' – problem med lagringen' : ''}</span>
         </AccordionTrigger>

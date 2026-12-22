@@ -23,7 +23,7 @@ import UserSelector from '@/components/UserSelector';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type {AppStore, DateCarBooking, Booking} from '@/store';
 import {setSelectedCar, setSelectedUsers} from '@/store';
-import {addDays, differenceInCalendarDays, format} from 'date-fns';
+import {addDays, differenceInCalendarDays, format, parseISO} from 'date-fns';
 import {Info, OctagonAlert, TriangleAlert} from 'lucide-react';
 import ConfirmationDialog from '@/components/confirmation-dialog';
 import {TimeSelector} from "@/components/time-selector";
@@ -72,7 +72,7 @@ const BookTrip = () => {
   const {selectedCar, cars} = useSelector((state: AppStore) => state.car);
   const {user} = useSelector((state: AppStore) => state.auth);
   const {selectedUsers, users} = useSelector((state: AppStore) => state.user);
-  const {bookings} = useSelector((state: AppStore) => state.booking);
+  const {bookings, loading: bookingsLoading} = useSelector((state: AppStore) => state.booking);
   const {trips} = useSelector((state: AppStore) => state.trip);
   const [bookingDate, setBookingDate] = useState(format(new Date(), 'yyyy-MM-dd'));
   const [bookingStartTime, setBookingStartTime] = useState('');
@@ -99,6 +99,16 @@ const BookTrip = () => {
   const [isComitting, setIsComitting] = useState(false);
   const [bookingToSwap, setBookingToSwap] = useState<Booking>(null);
   const [selectedTrip, setSelectedTrip] = useState<string>(null);
+  const [editSource, setEditSource] = useState<{
+    key: string;
+    dateCarBooking: DateCarBooking;
+    booking: Booking;
+    bookings: DateCarBooking[];
+  } | null>(null);
+  const [editLoad, setEditLoad] = useState<{key: string; error: string | null} | null>(null);
+  const editKey = location.state?.parent_id
+    ? JSON.stringify([location.state.parent_id, location.state.booking_id])
+    : null;
 
   const today = format(new Date(), 'yyyy-MM-dd');
 
@@ -111,39 +121,13 @@ const BookTrip = () => {
   }, [selectedCar, trips]);
 
   useEffect(() => {
-    if (location.state?.parent_id) {
+    if (editKey) {
+      if (editSource?.key === editKey || bookingsLoading) return;
       const {parent_id, booking_id} = location.state;
       const dateCarBooking = bookings.find(dcb => dcb.id === parent_id);
-
-      if (dateCarBooking) {
-        const bookingData = dateCarBooking.bookings.find(b => b.id === booking_id);
-
-        if (bookingData) {
-          setExistingBooking(booking_id);
-          setStoredDateCarBooking(dateCarBooking);
-          setIsEditing(true);
-          // Should warn if editing someone else booking
-          if (bookingData.byUser.id !== user.user_id) {
-            setAlerts([{type: "warn", message: "Du håller på att ändra bokning av " + bookingData.byUser.id}]);
-          }
-          dispatch(setSelectedCar(dateCarBooking.car.id));
-          dispatch(setSelectedUsers(bookingData.users.map(u => u.id)));
-          setBookingDate(dateCarBooking.date);
-          setBookingStartTime(timeToString(bookingData.startTime));
-          setBookingEndTime(timeToString(bookingData.endTime));
-          setDistance(bookingData.distance.toString());
-          setDestination(bookingData.destination || '');
-          setComment(bookingData.comment || '');
-          if (bookingData.logged) {
-            setSelectedTrip(bookingData.logged);
-          }
-
-          // Handle recurrence logic
-          if (bookingData.recurrenceId) {
-            setRecurrenceId(bookingData.recurrenceId);
-            fetchRecurrenceData(bookingData.recurrenceId);
-          }
-        }
+      const booking = dateCarBooking?.bookings.find(b => b.id === booking_id);
+      if (dateCarBooking && booking) {
+        setEditSource({key: editKey, dateCarBooking, booking, bookings});
       }
     } else if (location.state?.car) {
       const {car, date} = location.state;
@@ -153,45 +137,79 @@ const BookTrip = () => {
     } else {
       dispatch(setSelectedUsers([user.user_id]));
     }
-  }, [location.state, bookings, user.user_id]);
+  }, [editKey, editSource, location.state, bookings, bookingsLoading, user.user_id, dispatch]);
 
-  const fetchRecurrenceData = async (recurrenceId) => {
-    const recurrenceDoc = await getDoc(doc(db, 'recurrence', recurrenceId));
-    if (recurrenceDoc.exists()) {
-      const recurrenceData = recurrenceDoc.data();
-      if (recurrenceData.isMultiDay) {
-        setIsMultiDay(true);
-        // Find the first booking in the sequence to get start time and distance
-        const startDateBooking = bookings.find(b =>
-            b.date === recurrenceData.recurringStartDate &&
-            b.car.id === selectedCar
-        );
-        if (startDateBooking) {
-          const firstMultiDayBooking = startDateBooking.bookings.find(b => b.recurrenceId === recurrenceId);
-          if (firstMultiDayBooking) {
+  useEffect(() => {
+    if (!editSource || editSource.key !== editKey) return;
+    let active = true;
+    const {dateCarBooking, booking, bookings: sourceBookings} = editSource;
+
+    setExistingBooking(booking.id);
+    setStoredDateCarBooking(dateCarBooking);
+    setIsEditing(true);
+    setAlerts(booking.byUser.id !== user.user_id
+      ? [{type: "warn", message: "Du håller på att ändra bokning av " + booking.byUser.id}]
+      : []);
+    dispatch(setSelectedCar(dateCarBooking.car.id));
+    dispatch(setSelectedUsers(booking.users.map(u => u.id)));
+    setBookingDate(dateCarBooking.date);
+    setBookingStartTime(timeToString(booking.startTime));
+    setBookingEndTime(timeToString(booking.endTime));
+    setDistance(booking.distance.toString());
+    setDestination(booking.destination || '');
+    setComment(booking.comment || '');
+    setSelectedTrip(booking.logged || null);
+    setRecurrenceId(booking.recurrenceId || null);
+    setIsMultiDay(false);
+    setIsRecurring(false);
+
+    const loadRecurrence = async () => {
+      try {
+        if (booking.recurrenceId) {
+          const recurrenceDoc = await getDoc(doc(db, 'recurrence', booking.recurrenceId));
+          if (!recurrenceDoc.exists()) throw new Error('Bokningsserien saknas.');
+          const recurrenceData = recurrenceDoc.data();
+          if (recurrenceData.isMultiDay) {
+            const findSeriesBooking = (date: string) => sourceBookings
+              .filter(b => b.date === date && b.car.id === dateCarBooking.car.id)
+              .flatMap(b => b.bookings)
+              .find(b => b.recurrenceId === booking.recurrenceId);
+            const start = parseISO(recurrenceData.recurringStartDate);
+            const days = differenceInCalendarDays(parseISO(recurrenceData.recurringEndDate), start);
+            const first = findSeriesBooking(recurrenceData.recurringStartDate);
+            const last = findSeriesBooking(recurrenceData.recurringEndDate);
+            if (!Number.isInteger(days) || days < 1 || days + 1 > sourceBookings.length ||
+                !first || !last ||
+                Array.from({length: days + 1}, (_, day) => format(addDays(start, day), 'yyyy-MM-dd'))
+                  .some(date => !findSeriesBooking(date))) {
+              throw new Error('Hela flerdagarsbokningen finns inte bland de laddade bokningarna.');
+            }
+            if (!active) return;
+            setIsMultiDay(true);
             setBookingDate(recurrenceData.recurringStartDate);
-            setBookingStartTime(timeToString(firstMultiDayBooking.startTime));
+            setBookingStartTime(timeToString(first.startTime));
+            setBookingEndTime(timeToString(last.endTime));
+            setDistance(last.distance.toString());
+          } else {
+            if (!active) return;
+            setIsRecurring(true);
+            setRecurringDays(recurrenceData.recurringDays);
           }
+          setRecurringEndDate(recurrenceData.recurringEndDate);
         }
-        // Find the last booking in the sequence to get end time and distance
-        const endDateBooking = bookings.find(b =>
-            b.date === recurrenceData.recurringEndDate &&
-            b.car.id === selectedCar
-        );
-        if (endDateBooking) {
-          const lastMultiDayBooking = endDateBooking.bookings.find(b => b.recurrenceId === recurrenceId);
-          if (lastMultiDayBooking) {
-            setBookingEndTime(timeToString(lastMultiDayBooking.endTime));
-            setDistance(lastMultiDayBooking.distance.toString());
-          }
-        }
-      } else {
-        setIsRecurring(true);
-        setRecurringDays(recurrenceData.recurringDays);
+        if (active) setEditLoad({key: editSource.key, error: null});
+      } catch (error) {
+        console.error('Error loading booking:', error);
+        if (active) setEditLoad({
+          key: editSource.key,
+          error: error instanceof Error ? error.message : 'Bokningen kunde inte laddas.',
+        });
       }
-      setRecurringEndDate(recurrenceData.recurringEndDate);
-    }
-  };
+    };
+    setEditLoad(null);
+    void loadRecurrence();
+    return () => { active = false; };
+  }, [editSource, editKey, user.user_id, dispatch]);
 
   function timeToString(minutes: number): string {
     const hours = Math.floor(minutes / 60);
@@ -795,6 +813,27 @@ const BookTrip = () => {
     }
   }
 
+  if (editKey) {
+    const sourceMatches = editSource?.key === editKey;
+    const bookingMissing = !bookingsLoading && !sourceMatches &&
+      !bookings.some(dcb => dcb.id === location.state.parent_id &&
+        dcb.bookings.some(b => b.id === location.state.booking_id));
+    const error = bookingMissing ? 'Bokningen finns inte bland de laddade bokningarna.'
+      : editLoad?.key === editKey ? editLoad.error : null;
+    if (error || !sourceMatches || editLoad?.key !== editKey) {
+      return (
+        <Card className="max-w-md mx-auto p-6 space-y-4">
+          {error ? (
+            <>
+              <p role="alert">{error} Gå tillbaka och försök igen.</p>
+              <Button variant="outline" onClick={() => navigate('/booking-overview')}>Tillbaka</Button>
+            </>
+          ) : <p role="status">Laddar bokning...</p>}
+        </Card>
+      );
+    }
+  }
+
   return (
       <Card className="max-w-md mx-auto p-6 space-y-4">
         <ConfirmationDialog
@@ -904,40 +943,30 @@ const BookTrip = () => {
                     </div>
                 )}
 
-                {!isMultiDay && (
-                  <div className="space-y-2">
+                <div className="flex gap-2">
+                  <div className="space-y-2 flex-1 min-w-[10rem]">
                     <Label>Slutdatum</Label>
                     <Input
                         type="date"
                         value={recurringEndDate}
-                        disabled={isEditing}
+                        disabled={!isMultiDay && isEditing}
                         onChange={(e) => setRecurringEndDate(e.target.value)}
                         min={getBookingDate(bookingDate, 1)}
                         max={getBookingDate(undefined, 96)}
+                        className="px-1.5 w-full appearance-none"
                     />
                   </div>
-                )}
-
-                {isMultiDay && (
-                  <div className="flex gap-2 items-end">
-                    <div className="space-y-2">
-                      <Label>Slutdatum</Label>
-                      <Input
-                          type="date"
-                          value={recurringEndDate}
-                          onChange={(e) => setRecurringEndDate(e.target.value)}
-                          min={getBookingDate(bookingDate, 1)}
-                          max={getBookingDate(undefined, 96)}
+                  {isMultiDay && (
+                    <div className="flex-1 min-w-0">
+                      <TimeSelector
+                          label="Sluttid"
+                          value={bookingEndTime}
+                          onChange={setBookingEndTime}
+                          hourCount={25}
                       />
                     </div>
-                    <TimeSelector
-                        label="Sluttid"
-                        value={bookingEndTime}
-                        onChange={setBookingEndTime}
-                        hourCount={25}
-                    />
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
           )}
 

@@ -305,6 +305,27 @@ const BookTrip = () => {
     }
 
     try {
+      if (isEditing && isRecurring) {
+        return await runBookingTransaction(trace, async transaction => {
+          const ref = doc(db, 'date-car-bookings', storedDateCarBooking.id);
+          const snapshot = await readBookingDocument(transaction, ref, trace, 'Bokningsdag');
+          if (!snapshot.exists()) throw new Error('Bokningen finns inte längre. Ladda om sidan.');
+          const currentBookings = snapshot.data().bookings;
+          const current = currentBookings.find(b => b.id === existingBooking && b.recurrenceId === recurrenceId);
+          if (!current) throw new Error('Bokningen har ändrats. Ladda om sidan.');
+          if ((current.logged?.id || null) !== (editSource?.booking.logged || null)) {
+            throw new Error('Bokningens loggkoppling har ändrats. Ladda om sidan.');
+          }
+          const updatedBookings = currentBookings.map(b => {
+            if (b.id !== existingBooking) return b;
+            const { logged, ...rest } = b;
+            return selectedTrip ? { ...rest, logged: doc(db, 'trips', selectedTrip) } : rest;
+          });
+          transaction.update(ref, { bookings: updatedBookings });
+          return true;
+        });
+      }
+
       // Collect all dates that need booking before starting transaction
       const start = new Date(bookingDate);
       const end = new Date(recurringEndDate);
@@ -401,24 +422,41 @@ const BookTrip = () => {
         // Create or update all bookings for dates within the selected range
         for (const bookingData of bookingValidations) {
           // Check if the booking is already present
-          let currentBookingInData = bookingData.bookings ? bookingData.bookings.find(b => b.recurrenceId === recurrenceId)?.id : null;
-            const newBooking = {
-              id: currentBookingInData || doc(collection(db, 'date-car-bookings')).id,
-              users: selectedUsers.map(u => doc(db, 'users', u)),
-              startTime: timeToNumber(bookingData.startTime),
-              endTime: timeToNumber(bookingData.endTime),
-              distance: Number(bookingData.distance),
-              destination,
-              comment,
-              byUser: doc(db, 'users', user.user_id),
-              recurrenceId: recurrenceRef.id,
-              ...(selectedTrip && { logged: doc(db, 'trips', selectedTrip) })
-            };
+          const currentBooking = bookingData.bookings?.find(b => b.recurrenceId === recurrenceId);
+          const currentBookingInData = currentBooking?.id;
+          const linkChanged = isEditing && selectedTrip !== (editSource?.booking.logged || null);
+          if (linkChanged && currentBooking?.logged && currentBooking.logged.id !== selectedTrip) {
+            throw new Error('En bokningsdag är redan kopplad till en annan resa.');
+          }
+          if (currentBooking?.logged) {
+            const currentUsers = currentBooking.users.map(u => u.id).sort();
+            const requestedUsers = [...selectedUsers].sort();
+            if (currentBooking.startTime !== timeToNumber(bookingData.startTime) ||
+                currentBooking.endTime !== timeToNumber(bookingData.endTime) ||
+                currentBooking.distance !== Number(bookingData.distance) ||
+                (currentBooking.destination || '') !== destination ||
+                (currentBooking.comment || '') !== comment ||
+                JSON.stringify(currentUsers) !== JSON.stringify(requestedUsers)) {
+              throw new Error('En loggad bokningsdag kan inte ändras.');
+            }
+          }
+          const newBooking = currentBooking?.logged ? currentBooking : {
+            id: currentBookingInData || doc(collection(db, 'date-car-bookings')).id,
+            users: selectedUsers.map(u => doc(db, 'users', u)),
+            startTime: timeToNumber(bookingData.startTime),
+            endTime: timeToNumber(bookingData.endTime),
+            distance: Number(bookingData.distance),
+            destination,
+            comment,
+            byUser: doc(db, 'users', user.user_id),
+            recurrenceId: recurrenceRef.id,
+            ...(linkChanged && selectedTrip ? { logged: doc(db, 'trips', selectedTrip) } : {})
+          };
 
           if (bookingData.bookings) {
             const existingBookings = bookingData.bookings;
 
-            const updatedBookings = existingBooking
+            const updatedBookings = currentBookingInData
                 ? existingBookings.map(b => b.id === newBooking.id ? newBooking : b)
                 : [...existingBookings, newBooking];
 
@@ -439,6 +477,9 @@ const BookTrip = () => {
           const targetDates = new Set(bookingValidations.map(b => b.date));
           for (const dateBooking of allRecurrenceBookings) {
             if (!targetDates.has(dateBooking.date)) {
+              if (dateBooking.bookings.some(b => b.recurrenceId === recurrenceId && b.logged)) {
+                throw new Error('En loggad bokningsdag kan inte tas bort från serien.');
+              }
               const remaining = dateBooking.bookings.filter(b => b.recurrenceId !== recurrenceId);
               updateOrDeleteDateBooking(transaction, doc(db, 'date-car-bookings', dateBooking.id), remaining);
             }
@@ -452,15 +493,6 @@ const BookTrip = () => {
       setAlerts([{type: 'error', message: error.message}]);
       return false;
     }
-  };
-
-  const convertBookingBack = (booking: Booking): Booking => {
-    const { parent_id, logged, ...rest } = booking; // Exclude parent_id and logged
-    return {
-      ...rest,
-      users: booking.users.map(u => doc(db, 'users', u.id)),
-      byUser: doc(db, 'users', booking.byUser.id),
-    };
   };
 
   const createSingleBooking = async (startTime: string, endTime: string, dist: string, trace: BookingTrace) => {
@@ -482,6 +514,15 @@ const BookTrip = () => {
         const targetDateBookingsDoc = targetDateBooking ? await readBookingDocument(transaction, doc(db, 'date-car-bookings', targetDateBooking.id), trace, 'Måldag') : undefined;
         let sourceDateBookingsDoc = (movingBooking || bookingToSwap) ? await readBookingDocument(transaction, doc(db, 'date-car-bookings', sourceDateBooking.id), trace, 'Ursprungsdag') : undefined;
 
+        if (isEditing) {
+          const sourceSnapshot = movingBooking || bookingToSwap ? sourceDateBookingsDoc : targetDateBookingsDoc;
+          if (!sourceSnapshot?.exists()) throw new Error('Bokningsdagen finns inte längre. Ladda om sidan.');
+          const current = sourceSnapshot.data().bookings.find(b => b.id === existingBooking);
+          if (!current || (current.logged?.id || null) !== (editSource?.booking.logged || null)) {
+            throw new Error('Bokningen eller dess loggkoppling har ändrats. Ladda om sidan.');
+          }
+        }
+
         const newBooking = {
           id: existingBooking || doc(collection(db, 'date-car-bookings')).id,
           users: selectedUsers.map(u => doc(db, 'users', u)),
@@ -498,6 +539,11 @@ const BookTrip = () => {
           let existingBookings: Booking[] = targetDateBookingsDoc.data().bookings;
           // The swapped booking must be removed from target bookings before checking the overlap
           if (bookingToSwap) {
+            const currentSwap = existingBookings.find(b => b.id === bookingToSwap.id);
+            if (!currentSwap || currentSwap.logged || currentSwap.startTime !== bookingToSwap.startTime ||
+                currentSwap.endTime !== bookingToSwap.endTime) {
+              throw new Error('Bokningen som skulle byta bil har ändrats eller loggats. Ladda om sidan.');
+            }
             existingBookings = existingBookings.filter(b => b.id !== bookingToSwap.id);
           }
 
@@ -524,7 +570,7 @@ const BookTrip = () => {
         if (movingBooking || bookingToSwap) {
           let sourceBookings = sourceDateBookingsDoc.data().bookings;
           if (bookingToSwap) {
-            sourceBookings.push(convertBookingBack(bookingToSwap));
+            sourceBookings.push(targetDateBookingsDoc.data().bookings.find(b => b.id === bookingToSwap.id));
           }
           const updatedSourceBookings = sourceBookings.filter(b => b.id !== existingBooking);
           updateOrDeleteDateBooking(transaction, sourceDateBookingsDoc.ref, updatedSourceBookings);
@@ -777,6 +823,10 @@ const BookTrip = () => {
           setAlerts([{type: 'info', message: 'Byte av bil krockar med flera bokningar'}]);
           return false;
         } else if (type !== "none") {
+          if (booking.logged) {
+            setAlerts([{type: 'info', message: 'En loggad bokning kan inte byta bil'}]);
+            return false;
+          }
           if (booking.recurrenceId) {
             // Should check if the recurrence is multi-day, we can support moving a normal recurring booking.
             setAlerts([{type: 'info', message: 'Byte av bil krockar med upprepande bokning'}]);
@@ -891,7 +941,7 @@ const BookTrip = () => {
             <Checkbox
                 id="recurring"
                 checked={isRecurring}
-                disabled={isComitting}
+                disabled={isComitting || isEditing}
                 onCheckedChange={(checked) => {
                   setIsRecurring(checked === true);
                   if (checked) setIsMultiDay(false)

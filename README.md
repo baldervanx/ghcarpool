@@ -40,6 +40,12 @@ Export data, if "export-on-exit" isn't used:
 Create test-data automatically:
 `npm run seed`
 
+The seed script connects to Firestore and Auth emulators on localhost, not production.
+It deletes all Firestore emulator data for the configured project before seeding;
+existing Auth emulator accounts are retained. For Bil 2, the seed includes an
+unlogged booking older than the latest logged booking and another unlogged
+booking after it; logging should suggest the latter.
+
 Run the app locally:
 `npm run dev`
 
@@ -63,6 +69,12 @@ The expandable panel for administrators at the bottom of the home page shows tra
 document-read phases, booking snapshots and overview updates. The latest 1,000
 events are stored locally without booking contents or IDs; storage failures are
 shown in the panel. Preview bookings still use the real Firebase project.
+
+When logging a trip, the app suggests the earliest unlogged booking after the
+latest logged booking for that car within the previous 14 days through today.
+Multi-day bookings count once, on their final day. The trip and its booking
+links are saved in one transaction; incomplete or conflicting series must be
+resolved before logging.
 
 Deploy to production:
 `npx firebase deploy`

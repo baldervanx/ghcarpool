@@ -12,6 +12,8 @@
  *      Scenario 2 – Igår: Alice 09–15 (ologgad) på Bil 1
  *      Scenario 2 – 3 dagar sedan: Alice 08–18 (ologgad) på Bil 2
  *      Kontrolldata – 5 dagar sedan: Alice (loggad) på Bil 2 → ska EJ visas
+ *      Loggningsförslag – 7 dagar sedan: Alice (ologgad) på Bil 2 → ska EJ föreslås
+ *        eftersom bokningen 5 dagar sedan är loggad; föreslå i stället 3 dagar sedan
  *      Flerdag-test – Bil 3: pågående flerdag-bokning (2 dagar sedan → imorgon)
  *        → mellandagarna ska EJ trigga Scenario 2-varning
  *
@@ -23,7 +25,8 @@
  *   node scripts/seed-emulator.mjs
  */
 
-// Sätt emulatormiljövariabler INNAN firebase-admin laddas (dynamic import).
+// Alla Admin SDK-anrop måste gå till emulatorerna, aldrig till Firebase.
+// Sätt miljövariablerna INNAN firebase-admin laddas (dynamic import).
 process.env.FIRESTORE_EMULATOR_HOST = 'localhost:9090';
 process.env.FIREBASE_AUTH_EMULATOR_HOST = 'localhost:9099';
 
@@ -45,30 +48,25 @@ function dateStr(daysOffset = 0) {
   return d.toISOString().slice(0, 10);
 }
 
-/** Firestore Timestamp offset från idag (midnatt). */
-function tsDate(daysOffset = 0) {
+/** Firestore Timestamp offset från idag vid angivet klockslag. */
+function tsDate(daysOffset = 0, hour = 12) {
   const d = new Date();
   d.setDate(d.getDate() + daysOffset);
-  d.setHours(12, 0, 0, 0);
+  d.setHours(hour, 0, 0, 0);
   return Timestamp.fromDate(d);
 }
 
 // ── Rensa befintlig emulatordata ─────────────────────────────────────────────
 
 console.log('🗑️  Rensar emulatordata...');
-try {
-  const resp = await fetch(
-    'http://localhost:9090/emulator/v1/projects/ghcarpool-f49f9/databases/(default)/documents',
-    { method: 'DELETE' }
-  );
-  if (resp.ok) {
-    console.log('   Klart.');
-  } else {
-    console.warn('   Kunde inte rensa:', resp.status, await resp.text());
-  }
-} catch (e) {
-  console.warn('   Hoppar över rensning (emulatorn kanske inte stöder det):', e.message);
+const resp = await fetch(
+  'http://localhost:9090/emulator/v1/projects/ghcarpool-f49f9/databases/(default)/documents',
+  { method: 'DELETE' }
+);
+if (!resp.ok) {
+  throw new Error(`Kunde inte rensa emulatordata: ${resp.status} ${await resp.text()}`);
 }
+console.log('   Klart.');
 
 // ── Användare ────────────────────────────────────────────────────────────────
 
@@ -90,7 +88,8 @@ for (const u of usersData) {
   try {
     await auth.getUserByEmail(u.email);
     console.log(`   Auth-konto finns redan: ${u.email}`);
-  } catch {
+  } catch (error) {
+    if (error.code !== 'auth/user-not-found') throw error;
     await auth.createUser({ email: u.email, password: 'test123', displayName: u.shortName });
     console.log(`   Skapade: ${u.email}`);
   }
@@ -143,7 +142,13 @@ await db.doc('trips/trip_bil3_base').set({
   odo: 30080, distance: 80, cost: 280.0, comment: 'Kontoret',
   timestamp: tsDate(-20),
 });
+await db.doc('trips/trip_bil2_logged').set({
+  car: rBil2, byUser: rAlice, users: [rAlice],
+  odo: 20050, distance: 20, cost: 70.0, comment: 'Kontoret',
+  timestamp: tsDate(-5, 15),
+});
 console.log('   Bil 1 odo=10050, Bil 2 odo=20030, Bil 3 odo=30080.');
+console.log('   Bil 2 senare loggad resa: odo=20050.');
 
 // ── Bokningar ─────────────────────────────────────────────────────────────────
 
@@ -221,7 +226,7 @@ console.log(`   ${dateStr(-3)} Bil 2: Alice 08–18 (ologgad)  ← Scenario 2`);
 // ── 5 DAGAR SEDAN – Bil 2: Alice (LOGGAD – kontrolldata, ska EJ visas)
 // dcb_3d_bil2 är nyare, så denna skulle ändå inte synas i Scenario 2 p.g.a.
 // "senaste per bil"-logiken. Men loggad=true säkerställer att den filtreras bort.
-const rTripBil2Base = db.doc('trips/trip_bil2_base');
+const rTripBil2Logged = db.doc('trips/trip_bil2_logged');
 await db.doc('date-car-bookings/dcb_5d_bil2').set({
   car:  rBil2,
   date: dateStr(-5),
@@ -231,11 +236,24 @@ await db.doc('date-car-bookings/dcb_5d_bil2').set({
       byUser: rAlice, users: [rAlice],
       startTime: 600, endTime: 840,       // 10:00–14:00
       distance: 20, destination: 'Kontoret',
-      logged: rTripBil2Base,              // loggad ✓
+      logged: rTripBil2Logged,            // loggad ✓
     },
   ],
 });
 console.log(`   ${dateStr(-5)} Bil 2: Alice 10–14 (loggad ✓ – kontrolldata)`);
+
+// ── 7 DAGAR SEDAN – Bil 2: Alice (OLOGGAD, men äldre än den loggade bokningen)
+await db.doc('date-car-bookings/dcb_7d_bil2').set({
+  car: rBil2,
+  date: dateStr(-7),
+  bookings: [{
+    id: 'bk_7d_bil2_alice',
+    byUser: rAlice, users: [rAlice],
+    startTime: 480, endTime: 600,         // 08:00–10:00
+    distance: 15, destination: 'Kontoret',
+  }],
+});
+console.log(`   ${dateStr(-7)} Bil 2: Alice 08–10 (ologgad, äldre än loggad bokning)`);
 
 // ── PÅGÅENDE FLERDAG – Bil 3: Alice (2 dagar sedan → imorgon)
 // Testar att mellandagarna (igår, 2 dagar sedan) EJ triggar Scenario 2-varning,
@@ -306,4 +324,5 @@ console.log('  🟡 Scenario 2 – Ovanför dagsbokningarna:');
 console.log('     Bil 1: "Bokning igår har inte loggats" + Logga-knapp');
 console.log('     Bil 2: "Bokning [datum] har inte loggats" + Logga-knapp');
 console.log('  ✅ Bil 3 flerdag-bokning visas som aktiv (ingen felaktig Scenario 2-varning)');
+console.log('  ✅ Logga Bil 2: bokningen för 3 dagar sedan föreslås, inte den för 7 dagar sedan.');
 

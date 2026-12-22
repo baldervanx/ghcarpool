@@ -337,7 +337,7 @@ const settingsSlice = createSlice({
 });
 
 interface Trip {
-    id: IdObject,
+    id: string,
     byUser: IdObject,
     car: IdObject,
     comment?: string,

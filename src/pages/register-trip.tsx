@@ -1,10 +1,10 @@
 // pages/RegisterTrip.jsx
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {useLocation, useNavigate} from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { db } from '@/db/firebase';
-import {collection, doc, addDoc, updateDoc, getDoc, serverTimestamp, runTransaction} from 'firebase/firestore';
+import { doc, updateDoc, getDoc, serverTimestamp, type DocumentReference } from 'firebase/firestore';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -21,6 +21,8 @@ import type { AppStore } from '@/store';
 import { isOnline } from '@/lib/utils';
 import ConfirmationDialog from "@/components/confirmation-dialog";
 import { deleteLatestTrip } from '@/db/delete-trip';
+import { createTripReference, saveTrip, TripSaveError } from '@/db/save-trip';
+import { selectBookingToLog, type BookingForLogging, type BookingRecurrence } from '@/lib/select-booking-to-log';
 
 const MAX_DIST = 9999;
 const LONG_DIST: number = 500;
@@ -35,7 +37,7 @@ export function RegisterTrip() {
   const { user } = useSelector((state: AppStore) => state.auth);
   const { selectedUsers, users } = useSelector((state: AppStore) => state.user);
   const { data } = useSelector((state: AppStore) => state.settings);
-  const { bookings } = useSelector((state: AppStore) => state.booking);
+  const { bookings, loading: bookingsLoading } = useSelector((state: AppStore) => state.booking);
   const { trips, loading: tripsLoading } = useSelector((state: AppStore) => state.trip);
   const [lastOdometer, setLastOdometer] = useState('');
   const [tripDistance, setTripDistance] = useState(0);
@@ -50,7 +52,13 @@ export function RegisterTrip() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isConnectedBooking, setIsConnectedBooking] = useState(false);
-  const [connectedBooking, setConnectedBooking] = useState(null);
+  const [connectedBooking, setConnectedBooking] = useState<BookingForLogging | null>(null);
+  const [bookingSelectionLoading, setBookingSelectionLoading] = useState(true);
+  const [bookingSelectionError, setBookingSelectionError] = useState('');
+  const suggestedBookingKey = useRef<string | null>(null);
+  const initialBookingCar = useRef<string | null>(location.state?.booking?.car.id || null);
+  const pendingTripRef = useRef<DocumentReference | null>(null);
+  const submitting = useRef(false);
   const [dialogState, setDialogState] = useState({
     isOpen: false,
     title: '',
@@ -71,8 +79,8 @@ export function RegisterTrip() {
         setErrorMessage('Du är offline. Aktivera nätverk för att logga.');
         setIsProcessing(true);
       } else {
-        setErrorMessage(null);
-        setIsProcessing(false);
+        setErrorMessage(previous => previous === 'Du är offline. Aktivera nätverk för att logga.' ? null : previous);
+        if (!submitting.current) setIsProcessing(false);
       }
     };
     window.addEventListener('online', handleOnlineStatus);
@@ -87,8 +95,6 @@ export function RegisterTrip() {
   useEffect(() => {
     if (location.state && location.state.booking) {
        const booking = location.state.booking;
-       setIsConnectedBooking(true);
-       setConnectedBooking(booking);
        dispatch(setSelectedCar(booking.car.id));
        dispatch(setSelectedUsers(booking.users.map(u => u.id)));
     }
@@ -99,40 +105,73 @@ export function RegisterTrip() {
     setConnectedBooking(null);
   };
 
-  // If user navigates directly and selects a car, auto-select the most recent unlogged booking
-  // for that car (today or within the past 14 days)
   useEffect(() => {
-    if (location.state?.booking) return; // do not override explicit navigation
-    if (!selectedCar) return clearConnectedBooking();
-
-    const today = format(new Date(), 'yyyy-MM-dd');
-    const twoWeeksAgo = format(addDays(new Date(), -14), 'yyyy-MM-dd');
-
-    // Search from oldest date first – log trips in chronological order
-    const recentBookings = bookings
-      .filter(dcb => dcb.car.id === selectedCar && dcb.date <= today && dcb.date >= twoWeeksAgo)
-      .sort((a, b) => a.date.localeCompare(b.date));
-
-    for (const dcb of recentBookings) {
-      const candidates = dcb.bookings
-        .filter(b => !b.logged && !(b.recurrenceId && b.endTime === 1440)) // skip multi-day intermediate days
-        .sort((a, b) => (a.endTime ?? 0) - (b.endTime ?? 0));
-      if (candidates.length > 0) {
-        const chosen = candidates[0];
-        const augmented = { ...chosen, car: { id: selectedCar }, date: dcb.date, parent_id: dcb.id };
-        setIsConnectedBooking(true);
-        setConnectedBooking(augmented);
+    if (initialBookingCar.current) {
+      if (initialBookingCar.current !== selectedCar) {
+        setBookingSelectionLoading(true);
         return;
       }
+      initialBookingCar.current = null;
     }
-    clearConnectedBooking();
-  }, [selectedCar, bookings, location.state]);
+    if (!selectedCar) {
+      suggestedBookingKey.current = null;
+      clearConnectedBooking();
+      setBookingSelectionLoading(false);
+      setBookingSelectionError('');
+      return;
+    }
+    let active = true;
+    setBookingSelectionLoading(true);
+    setBookingSelectionError('');
+    if (bookingsLoading) return () => { active = false; };
+
+    const loadSuggestion = async () => {
+      try {
+        const today = format(new Date(), 'yyyy-MM-dd');
+        const earliest = format(addDays(new Date(), -14), 'yyyy-MM-dd');
+        const recurrenceIds = Array.from(new Set(bookings
+          .filter(day => day.car.id === selectedCar && day.date >= earliest && day.date <= today)
+          .flatMap(day => day.bookings.map(booking => booking.recurrenceId))
+          .filter((id): id is string => Boolean(id))));
+        const entries = await Promise.all(recurrenceIds.map(async id => {
+          const snapshot = await getDoc(doc(db, 'recurrence', id));
+          if (!snapshot.exists()) throw new Error('Bokningsserien saknas.');
+          const data = snapshot.data();
+          if (typeof data.isMultiDay !== 'boolean' ||
+              (data.isMultiDay && typeof data.recurringEndDate !== 'string')) {
+            throw new Error('Bokningsserien är ofullständig.');
+          }
+          return [id, { isMultiDay: data.isMultiDay, recurringEndDate: data.recurringEndDate }] as const;
+        }));
+        const recurrences: Record<string, BookingRecurrence> = Object.fromEntries(entries);
+        const chosen = selectBookingToLog(bookings, selectedCar, recurrences, new Date());
+        if (!active) return;
+        const key = chosen ? `${chosen.parent_id}:${chosen.id}` : null;
+        if (key !== suggestedBookingKey.current) {
+          setIsConnectedBooking(Boolean(chosen));
+          if (chosen && location.state?.booking) dispatch(setSelectedUsers(chosen.users.map(u => u.id)));
+        }
+        suggestedBookingKey.current = key;
+        setConnectedBooking(chosen);
+      } catch (error) {
+        console.error('Error selecting booking:', error);
+        if (!active) return;
+        suggestedBookingKey.current = null;
+        clearConnectedBooking();
+        setBookingSelectionError('Kunde inte avgöra vilken bokning som ska loggas. Försök igen genom att ladda om sidan.');
+      } finally {
+        if (active) setBookingSelectionLoading(false);
+      }
+    };
+    void loadSuggestion();
+    return () => { active = false; };
+  }, [selectedCar, bookings, bookingsLoading, location.state, dispatch]);
 
   useEffect(() => {
-    setErrorMessage('');
     if (selectedCar) {
       const relevantTrips = trips.filter(trip => trip.car.id === selectedCar);
       if (relevantTrips.length > 0) {
+        setErrorMessage(previous => previous === 'Kan inte hämta senaste mätarställning för vald bil.' ? null : previous);
         const [latestTrip, prevTrip] = relevantTrips;
         setLastTrip(latestTrip);
         setPreviousTrip(prevTrip);
@@ -224,7 +263,7 @@ export function RegisterTrip() {
   };
 
   function distanceSimilarToBooking() {
-    if (!isConnectedBooking || !connectedBooking) return true;
+    if (isEditMode || !isConnectedBooking || !connectedBooking) return true;
     let distDiff: number = connectedBooking.distance / 5;
     if (distDiff < 2) distDiff = 2;
     return (connectedBooking.distance - distDiff < tripDistance) && (connectedBooking.distance + distDiff > tripDistance);
@@ -292,16 +331,18 @@ export function RegisterTrip() {
           'Angiven sträcka skiljer sig från bokningens ' + connectedBooking.distance
           + ' är detta förväntat?'))
         return;
-    } else if (!isConnectedBooking && tripDistance > LONG_DIST) {
+    } else if (!isEditMode && !isConnectedBooking && tripDistance > LONG_DIST) {
         if (!await showConfirmDialog('Bekräfta lång sträcka',
             'Den angivna sträckan är ovanligt lång (' + tripDistance + ' km). Vill du fortsätta?'))
           return;
     }
 
-    if (isProcessing) return;
+    if (isProcessing || submitting.current || (!isEditMode && (bookingSelectionLoading || bookingSelectionError))) return;
+    submitting.current = true;
 
     try {
       setIsProcessing(true);
+      setErrorMessage(null);
 
       const carRef = doc(db, 'cars', selectedCar);
       const userRefs = selectedUsers.map((u) => doc(db, 'users', u));
@@ -317,70 +358,25 @@ export function RegisterTrip() {
         byUser: byUser
       };
 
-      let tripRef;
       if (isEditMode && lastTrip) {
-        tripRef = doc(db, 'trips', lastTrip.id);
+        const tripRef = doc(db, 'trips', lastTrip.id);
         await updateDoc(tripRef, {
           ...tripData,
           editedAt: serverTimestamp()
         });
       } else {
-        console.log('Submitting trip:', tripData);
-        tripRef = await addDoc(collection(db, 'trips'), {
-          ...tripData,
-          timestamp: serverTimestamp()
-        });
+        const tripRef = pendingTripRef.current || createTripReference();
+        pendingTripRef.current = tripRef;
+        await saveTrip(tripRef, tripData, isConnectedBooking ? connectedBooking : null, bookings);
+        pendingTripRef.current = null;
       }
-
-       if (isConnectedBooking && connectedBooking) {
-         // For multi-day bookings, we need to mark all bookings with the same recurrenceId as logged
-         // For single bookings, just mark the specific booking
-         const recurrenceId = connectedBooking.recurrenceId;
-
-         let isMultiDay = false;
-         if (recurrenceId) {
-           const recurrenceDoc = await getDoc(doc(db, 'recurrence', recurrenceId));
-           isMultiDay = recurrenceDoc.exists() && recurrenceDoc.data().isMultiDay === true;
-         }
-
-         if (recurrenceId && isMultiDay) {
-           // Multi-day booking: mark all bookings in the multi-day sequence.
-           const bookingsToUpdate = bookings.filter(dcb =>
-             dcb.bookings.some(b => b.recurrenceId === recurrenceId)
-           );
-
-           for (const dateCarBooking of bookingsToUpdate) {
-             const dateCarDocRef = doc(db, 'date-car-bookings', dateCarBooking.id);
-             await runTransaction(db, async (transaction) => {
-               const dateBookingsDoc = await transaction.get(dateCarDocRef);
-               if (dateBookingsDoc.exists()) {
-                 const existingBookings = dateBookingsDoc.data().bookings;
-                 const updatedBookings = existingBookings.map(b =>
-                   b.recurrenceId === recurrenceId ? {...b, logged: tripRef} : b
-                 );
-                 transaction.update(dateCarDocRef, {bookings: updatedBookings});
-               }
-             });
-           }
-         } else {
-           // Single or recurring booking: mark only this specific booking.
-           const dateCarDocRef = doc(db, 'date-car-bookings', connectedBooking.parent_id);
-           await runTransaction(db, async (transaction) => {
-             const dateBookingsDoc = await transaction.get(dateCarDocRef);
-             if (dateBookingsDoc.exists()) {
-               const existingBookings = dateBookingsDoc.data().bookings;
-               const updatedBookings =
-                   existingBookings.map(b => b.id === connectedBooking.id ? {...b, logged: tripRef} : b);
-               transaction.update(dateCarDocRef, {bookings: updatedBookings});
-             }
-           });
-         }
-       }
       navigate('/trip-log');
     } catch (error) {
       console.error('Error saving trip:', error);
-      setErrorMessage('Ett fel uppstod när resan skulle sparas');
+      setErrorMessage(error instanceof TripSaveError ? error.message
+        : 'Kunde inte bekräfta att resan sparades. Kontrollera reseloggen innan du försöker igen.');
     } finally {
+      submitting.current = false;
       setIsProcessing(false);
     }
   };
@@ -487,7 +483,22 @@ export function RegisterTrip() {
           />
         </div>
 
-        {selectedCar && !connectedBooking && (
+        {bookingSelectionLoading && !isEditMode && <p role="status">Söker bokning...</p>}
+        {bookingSelectionError && !isEditMode && <p role="alert">{bookingSelectionError}</p>}
+
+        {!isEditMode && !bookingSelectionLoading && !bookingSelectionError &&
+          location.state?.booking && location.state.booking.car.id === selectedCar &&
+          (location.state.booking.id !== connectedBooking?.id ||
+           location.state.booking.parent_id !== connectedBooking?.parent_id) && (
+            <Alert variant="warning">
+              <AlertTriangle size={16} />
+              <AlertDescription>
+                Den valda bokningen är inte nästa ologgade i tidsordning. Kontrollera vilken bokning som föreslås.
+              </AlertDescription>
+            </Alert>
+        )}
+
+        {selectedCar && !connectedBooking && !bookingSelectionLoading && !bookingSelectionError && !isEditMode && (
             <Alert variant="warning">
               <AlertTriangle size={16} />
               <AlertDescription>
@@ -496,7 +507,7 @@ export function RegisterTrip() {
             </Alert>
         )}
 
-        {connectedBooking && (
+        {connectedBooking && !isEditMode && !bookingSelectionLoading && !bookingSelectionError && (
             <div className="flex items-center space-x-2">
               <Checkbox
                   id="connected-booking"
@@ -514,7 +525,7 @@ export function RegisterTrip() {
              </div>
          )}
 
-        {connectedBooking && connectedBooking.date && connectedBooking.date !== format(new Date(), 'yyyy-MM-dd') && (
+        {!isEditMode && !bookingSelectionLoading && !bookingSelectionError && connectedBooking && connectedBooking.date && connectedBooking.date !== format(new Date(), 'yyyy-MM-dd') && (
             <Alert variant="warning">
               <AlertTriangle size={16} />
               <AlertDescription>
@@ -536,7 +547,8 @@ export function RegisterTrip() {
             className="w-full"
             onClick={handleSubmit}
             disabled={
-                isProcessing || !selectedCar || selectedUsers.length === 0 || !newOdometer || tripDistance <= 0
+                isProcessing || !selectedCar || selectedUsers.length === 0 || !newOdometer || tripDistance <= 0 ||
+                (!isEditMode && (bookingSelectionLoading || Boolean(bookingSelectionError)))
             }
         >
           {isProcessing && isOnline() ? 'Sparar ...' : (isEditMode ? 'Uppdatera resa' : 'Spara resa')}

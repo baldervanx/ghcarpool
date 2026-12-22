@@ -1,19 +1,27 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { addDays, format } from 'date-fns';
+import type { DateCarBooking } from '@/store';
+import { doc, runTransaction } from 'firebase/firestore';
+import * as firestore from 'firebase/firestore';
+import { db } from '@/db/firebase';
+import { getCollectionDocs, resetMockData } from '@/test/mocks';
 import { RegisterTrip } from './register-trip';
 
 const mocks = vi.hoisted(() => ({
   deleteTrip: vi.fn(),
   navigate: vi.fn(),
   dispatch: vi.fn(),
+  saveTrip: vi.fn(),
+  tripRef: { id: 'new-trip' },
   state: {
     car: { selectedCar: 'car1' },
     auth: { user: { user_id: 'user1' } },
     user: { selectedUsers: ['user1'], users: [{ id: 'user1' }] },
     settings: { data: { cost_per_km: 1 } },
-    booking: { bookings: [] },
+    booking: { bookings: [] as DateCarBooking[], loading: false },
     trip: {
       loading: false,
       trips: [
@@ -35,12 +43,21 @@ vi.mock('react-router-dom', async importOriginal => ({
 vi.mock('@/components/CarSelector', () => ({ CarSelector: () => null }));
 vi.mock('@/components/UserSelector', () => ({ default: () => null }));
 vi.mock('@/db/delete-trip', () => ({ deleteLatestTrip: mocks.deleteTrip }));
+vi.mock('@/db/save-trip', async importOriginal => ({
+  ...await importOriginal<typeof import('@/db/save-trip')>(),
+  createTripReference: () => mocks.tripRef,
+  saveTrip: mocks.saveTrip,
+}));
 
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.state.trip.trips[0].byUser.id = 'user1';
+  mocks.state.booking.bookings = [];
+  resetMockData();
   mocks.deleteTrip.mockResolvedValue(undefined);
+  mocks.saveTrip.mockReset();
 });
+afterEach(() => vi.restoreAllMocks());
 
 describe('RegisterTrip deletion', () => {
   it('requires edit mode and confirmation before deleting', async () => {
@@ -57,9 +74,116 @@ describe('RegisterTrip deletion', () => {
     expect(mocks.navigate).toHaveBeenCalledWith('/trip-log');
   });
 
-  it('does not offer editing or deletion for another user’s latest trip', () => {
+  describe('RegisterTrip booking selection and saving', () => {
+    it('uses the earliest eligible booking even when opened from a different booking', async () => {
+      const date = format(addDays(new Date(), -1), 'yyyy-MM-dd');
+      const laterDate = format(new Date(), 'yyyy-MM-dd');
+      const makeBooking = (id: string, endTime: number, logged?: string) => ({
+        id, startTime: endTime - 60, endTime, distance: 10, destination: '',
+        users: [{ id: 'user1' }], byUser: { id: 'user1' }, ...(logged ? { logged } : {}),
+      });
+      const day = {
+        id: 'day', date, car: { id: 'car1' },
+        bookings: [makeBooking('stale', 540), makeBooking('logged', 600, 'old-trip'), makeBooking('eligible', 660)],
+      };
+      const today = { id: 'today', date: laterDate, car: { id: 'car1' }, bookings: [makeBooking('clicked', 720)] };
+      mocks.state.booking.bookings = [day, today];
+      render(<MemoryRouter initialEntries={[{
+        pathname: '/register-trip',
+        state: { booking: { ...today.bookings[0], parent_id: today.id, date: today.date, car: today.car } },
+      }]}><RegisterTrip /></MemoryRouter>);
+
+      expect(await screen.findByLabelText(/För bokning.*sluttid 11:00/)).toBeTruthy();
+      expect(screen.getByText(/Observera: Du loggar en bokning från/)).toBeTruthy();
+      expect(screen.getByText(/Den valda bokningen är inte nästa ologgade/)).toBeTruthy();
+    });
+
+    it('reuses the same trip reference after an uncertain save failure', async () => {
+      const date = format(new Date(), 'yyyy-MM-dd');
+      mocks.state.booking.bookings = [{
+        id: 'day', date, car: { id: 'car1' }, bookings: [{
+          id: 'booking', startTime: 480, endTime: 540, distance: 10, destination: '',
+          users: [{ id: 'user1' }], byUser: { id: 'user1' },
+        }],
+      }];
+      mocks.saveTrip.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce(undefined);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      const odometerInputs = document.querySelectorAll('input[type="number"]');
+      fireEvent.change(odometerInputs[2], { target: { value: '120' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Spara resa' }));
+      expect(await screen.findByText(/Kunde inte bekräfta att resan sparades/)).toBeTruthy();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Spara resa' }));
+      await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith('/trip-log'));
+      expect(mocks.saveTrip).toHaveBeenCalledTimes(2);
+      expect(mocks.saveTrip.mock.calls[0][0]).toBe(mocks.saveTrip.mock.calls[1][0]);
+      expect(mocks.saveTrip.mock.calls[0][2].id).toBe('booking');
+    });
+
+    it('uses the last day of a multi-day series when finding the latest logged booking', async () => {
+      const yesterday = format(addDays(new Date(), -1), 'yyyy-MM-dd');
+      const today = format(new Date(), 'yyyy-MM-dd');
+      const makeBooking = (id: string, startTime: number, endTime: number, recurrenceId?: string, logged?: string) => ({
+        id, startTime, endTime, distance: 10, destination: '', users: [{ id: 'user1' }],
+        byUser: { id: 'user1' }, ...(recurrenceId ? { recurrenceId } : {}), ...(logged ? { logged } : {}),
+      });
+      mocks.state.booking.bookings = [
+        { id: 'day-1', date: yesterday, car: { id: 'car1' }, bookings: [makeBooking('first', 480, 1440, 'series', 'trip')] },
+        { id: 'day-2', date: today, car: { id: 'car1' }, bookings: [
+          makeBooking('last', 0, 600, 'series'), makeBooking('next', 600, 660),
+        ] },
+      ];
+      await runTransaction(db, async transaction => {
+        transaction.set(doc(db, 'recurrence', 'series'), { isMultiDay: true, recurringEndDate: today });
+      });
+      render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      expect(await screen.findByLabelText(/För bokning.*sluttid 11:00/)).toBeTruthy();
+    });
+
+    it('does not silently guess when recurrence metadata cannot be loaded', async () => {
+      const date = format(new Date(), 'yyyy-MM-dd');
+      mocks.state.booking.bookings = [{
+        id: 'day', date, car: { id: 'car1' }, bookings: [{
+          id: 'booking', startTime: 480, endTime: 540, distance: 10, destination: '',
+          users: [{ id: 'user1' }], byUser: { id: 'user1' }, recurrenceId: 'series',
+        }],
+      }];
+      vi.spyOn(firestore, 'getDoc').mockRejectedValueOnce(new Error('network'));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      expect((await screen.findByRole('alert')).textContent).toContain('Kunde inte avgöra vilken bokning');
+      expect(screen.getByRole('button', { name: 'Spara resa' }).hasAttribute('disabled')).toBe(true);
+      expect(mocks.saveTrip).not.toHaveBeenCalled();
+    });
+
+    it('does not attach the suggested booking when editing an existing trip', async () => {
+      const date = format(new Date(), 'yyyy-MM-dd');
+      mocks.state.booking.bookings = [{
+        id: 'day', date, car: { id: 'car1' }, bookings: [{
+          id: 'booking', startTime: 480, endTime: 540, distance: 10, destination: '',
+          users: [{ id: 'user1' }], byUser: { id: 'user1' },
+        }],
+      }];
+      await runTransaction(db, async transaction => {
+        transaction.set(doc(db, 'trips', 'trip1'), { odo: 110 });
+      });
+      render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+      await screen.findByLabelText(/För bokning.*sluttid 09:00/);
+      fireEvent.click(screen.getByLabelText('Redigera din senaste resa'));
+      expect(screen.queryByLabelText(/För bokning/)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Uppdatera resa' }));
+      await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith('/trip-log'));
+      expect(mocks.saveTrip).not.toHaveBeenCalled();
+      expect(getCollectionDocs('trips')[0].odo).toBe(110);
+    });
+  });
+
+  it('does not offer editing or deletion for another user’s latest trip', async () => {
     mocks.state.trip.trips[0].byUser.id = 'other';
     render(<MemoryRouter><RegisterTrip /></MemoryRouter>);
+    await screen.findByText(/Ingen ologgad bokning hittades/);
     expect(screen.queryByLabelText('Redigera din senaste resa')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Radera loggning' })).not.toBeInTheDocument();
   });

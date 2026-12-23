@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {useLocation, useNavigate} from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { Button } from '@/components/ui/button';
@@ -9,7 +9,7 @@ import { Card } from '@/components/ui/card';
 import { CarSelector } from '@/components/CarSelector';
 import UserSelector from '@/components/UserSelector';
 import { setSelectedUsers, setSelectedCar } from '@/store';
-import { format } from 'date-fns';
+import { addDays, format } from 'date-fns';
 import { sv } from 'date-fns/locale';
 import type { AppStore, Booking } from '@/store';
 import { isOnline } from '@/lib/utils';
@@ -18,7 +18,7 @@ import { tripsApi } from '@/api/trips';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AlertTriangle } from 'lucide-react';
 import { ApiError } from '@/api/client';
-import { getLogBookings, getRecentLogBookings, getPrecedingUnloggedBooking } from '@/lib/booking-log';
+import { getLogBookings, getPrecedingUnloggedBooking, selectBookingToLog } from '@/lib/booking-log';
 import { useBookingClock } from '@/lib/use-booking-clock';
 
 const MAX_DIST = 9999;
@@ -34,7 +34,7 @@ export function RegisterTrip() {
   const { user } = useSelector((state: AppStore) => state.auth);
   const { selectedUsers, users } = useSelector((state: AppStore) => state.user);
   const { data } = useSelector((state: AppStore) => state.settings);
-  const { bookings } = useSelector((state: AppStore) => state.booking);
+  const { bookings, loadedMonths, syncReady } = useSelector((state: AppStore) => state.booking);
   const { trips, loading: tripsLoading } = useSelector((state: AppStore) => state.trip);
   const [lastOdometer, setLastOdometer] = useState('');
   const [tripDistance, setTripDistance] = useState(0);
@@ -51,10 +51,16 @@ export function RegisterTrip() {
   const [isConnectedBooking, setIsConnectedBooking] = useState(false);
   const [connectedBooking, setConnectedBooking] = useState<ConnectedBooking | null>(null);
   const [loggingForOthersConfirmed, setLoggingForOthersConfirmed] = useState(false);
+  const participantDefaultKey = useRef<string | null>(null);
   const now = useBookingClock();
   const logBookings = useMemo(() => getLogBookings(bookings, cars), [bookings, cars]);
   const selectedCarInfo = cars.find(car => car.id === selectedCar);
   const canLogCar = selectedCarInfo !== undefined && selectedCarInfo.hasLog !== false;
+  const bookingSelectionReady = syncReady && [format(addDays(now, -14), 'yyyy-MM'), format(now, 'yyyy-MM')]
+    .every(month => loadedMonths.includes(month));
+  const suggestion = useMemo(() => selectedCarInfo && canLogCar && bookingSelectionReady
+    ? selectBookingToLog(bookings, selectedCarInfo, now)
+    : { booking: null, error: undefined }, [bookings, selectedCarInfo, canLogCar, bookingSelectionReady, now]);
   const explicitBooking: ConnectedBooking | undefined = location.state?.booking;
   const latestExplicitBooking = bookings.flatMap(container => container.bookings)
     .find(booking => booking.id === explicitBooking?.id);
@@ -84,10 +90,6 @@ export function RegisterTrip() {
     onConfirm: null,
     onCancel: null
   });
-
-  useEffect(() => {
-    if (user && !location.state?.booking) dispatch(setSelectedUsers([user.user_id]));
-  }, [dispatch, user?.user_id, location.state]);
 
   useEffect(() => {
     setLoggingForOthersConfirmed(false);
@@ -129,11 +131,7 @@ export function RegisterTrip() {
     const explicit: ConnectedBooking | undefined = location.state?.booking;
     const chosen = explicit?.car.id === selectedCar
       ? logBookings.find(booking => booking.id === explicit.id) ?? explicit
-      : getRecentLogBookings(logBookings, now).find(booking =>
-        booking.car.id === selectedCar && !booking.logged &&
-        (booking.date < format(now, 'yyyy-MM-dd') ||
-          booking.startTime <= now.getHours() * 60 + now.getMinutes()),
-      );
+      : logBookings.find(booking => booking.id === suggestion.booking?.id) ?? suggestion.booking;
     if (chosen?.logged) {
       clearConnectedBooking();
       setErrorMessage('Bokningen har redan loggats. Kontrollera körjournalen innan du registrerar en ny resa.');
@@ -145,14 +143,21 @@ export function RegisterTrip() {
     } else {
       clearConnectedBooking();
     }
-  }, [selectedCar, canLogCar, logBookings, location.state, now, connectedBooking?.id]);
+  }, [selectedCar, canLogCar, logBookings, location.state, suggestion, connectedBooking?.id]);
 
   useEffect(() => {
-    if (connectedBooking && !isEditMode) {
-      dispatch(setSelectedUsers(connectedBooking.users.map(member => member.id)));
-      setComment(connectedBooking.destination || '');
+    if (isEditMode) {
+      participantDefaultKey.current = null;
+      return;
     }
-  }, [connectedBooking, dispatch, isEditMode]);
+    if (!user?.user_id) return;
+    const linked = isConnectedBooking ? connectedBooking : null;
+    const key = JSON.stringify([user.user_id, linked?.car.id, linked?.id]);
+    if (participantDefaultKey.current === key) return;
+    participantDefaultKey.current = key;
+    dispatch(setSelectedUsers(linked ? linked.users.map(member => member.id) : [user.user_id]));
+    if (linked) setComment(linked.destination || '');
+  }, [connectedBooking, dispatch, isConnectedBooking, isEditMode, user?.user_id]);
 
   useEffect(() => {
     setErrorMessage('');
@@ -272,7 +277,40 @@ export function RegisterTrip() {
     });
   };
 
+  const handleDelete = async () => {
+    if (!selectedCar || !lastTrip || !canEdit || isProcessing) return;
+    if (!isOnline()) {
+      setErrorMessage('Du är offline. Aktivera nätverk för att radera en loggning.');
+      return;
+    }
+    if (!await showConfirmDialog(
+      'Radera senaste loggningen?',
+      'Loggningen raderas och eventuella kopplade bokningar blir ologgade. Åtgärden kan inte ångras.',
+    )) return;
+    setIsProcessing(true);
+    setErrorMessage(null);
+    try {
+      await tripsApi.delete(lastTrip.id);
+      navigate('/trip-log');
+    } catch (error) {
+      console.error('Error deleting trip:', error);
+      setErrorMessage(error instanceof ApiError
+        ? error.message
+        : 'Kunde inte bekräfta att loggningen raderades. Kontrollera reseloggen och anslutningen.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
   const handleSubmit = async () => {
+    if (!isEditMode && !bookingSelectionReady) {
+      setErrorMessage('Bokningslistan är inte synkroniserad. Kontrollera anslutningen och vänta på avstämning.');
+      return;
+    }
+    if (!isEditMode && suggestion.error) {
+      setErrorMessage(suggestion.error);
+      return;
+    }
     if (unresolvedRecurrence) {
       setErrorMessage('Bokningsseriens typ saknas. Välj återkommande eller flerdagars i bokningen innan resan loggas.');
       return;
@@ -375,6 +413,18 @@ export function RegisterTrip() {
         {unresolvedRecurrence && (
             <Alert variant="destructive">
               <AlertDescription>Bokningsseriens typ saknas. Välj återkommande eller flerdagars i bokningen innan resan loggas.</AlertDescription>
+            </Alert>
+        )}
+
+        {!isEditMode && !bookingSelectionReady && (
+            <Alert variant="destructive">
+              <AlertDescription>Bokningslistan är inte synkroniserad. Kontrollera anslutningen och vänta på avstämning.</AlertDescription>
+            </Alert>
+        )}
+
+        {!isEditMode && suggestion.error && (
+            <Alert variant="destructive">
+              <AlertDescription>{suggestion.error}</AlertDescription>
             </Alert>
         )}
 
@@ -508,7 +558,7 @@ export function RegisterTrip() {
             </div>
         )}
 
-        {!isEditMode && canLogCar && !connectedBooking && (
+        {!isEditMode && canLogCar && bookingSelectionReady && !connectedBooking && (
             <Alert variant="default" className="border-yellow-500">
               <AlertTriangle size={16} />
               <AlertDescription>Ingen ologgad bokning hittades för vald bil. Kontrollera att du loggar rätt resa.</AlertDescription>
@@ -519,6 +569,15 @@ export function RegisterTrip() {
             <Alert variant="default" className="border-yellow-500">
               <AlertTriangle size={16} />
               <AlertDescription>Observera: Du loggar en bokning från {format(new Date(`${connectedBooking.date}T00:00:00`), 'EEE d MMM', { locale: sv })}. Kontrollera att detta är korrekt.</AlertDescription>
+            </Alert>
+        )}
+
+        {!isEditMode && isConnectedBooking && explicitBooking?.car.id === selectedCar &&
+          connectedBooking?.id === explicitBooking.id && bookingSelectionReady && !suggestion.error &&
+          connectedBooking.id !== suggestion.booking?.id && (
+            <Alert className="border-yellow-500">
+              <AlertTriangle size={16} />
+              <AlertDescription>Den valda bokningen är inte nästa bokning i kronologisk ordning. Kontrollera att rätt resa loggas.</AlertDescription>
             </Alert>
         )}
 
@@ -535,12 +594,17 @@ export function RegisterTrip() {
             className="w-full"
             onClick={handleSubmit}
             disabled={
-                isProcessing || !canLogCar || selectedBookingLogged || unresolvedRecurrence || selectedUsers.length === 0 || !newOdometer || tripDistance <= 0 ||
+                isProcessing || !canLogCar || selectedBookingLogged || unresolvedRecurrence || (!isEditMode && (!bookingSelectionReady || !!suggestion.error)) || selectedUsers.length === 0 || !newOdometer || tripDistance <= 0 ||
                 (!isEditMode && loggingForOthers && !loggingForOthersConfirmed)
             }
         >
           {isProcessing && isOnline() ? 'Sparar ...' : (isEditMode ? 'Uppdatera resa' : 'Spara resa')}
         </Button>
+        {isEditMode && lastTrip && canEdit && (
+          <Button className="w-full" variant="destructive" onClick={handleDelete} disabled={isProcessing || tripsLoading}>
+            Radera loggning
+          </Button>
+        )}
       </Card>
   );
 }

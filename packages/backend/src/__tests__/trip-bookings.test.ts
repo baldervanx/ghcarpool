@@ -10,22 +10,26 @@ import { assertBookingTestDatabase } from './booking-test-database';
 const prefix = `trip-bookings-${randomUUID()}`;
 const ids = {
   actor: `${prefix}-actor`, creator: `${prefix}-creator`, rider: `${prefix}-rider`,
-  other: `${prefix}-other`, outsider: `${prefix}-outsider`,
+  other: `${prefix}-other`, outsider: `${prefix}-outsider`, admin: `${prefix}-admin`,
 };
 const carIds = [`${prefix}-car`, `${prefix}-other-car`, `${prefix}-trailer`];
 let agent: request.Agent;
+let adminAgent: request.Agent;
+let outsiderAgent: request.Agent;
 const subscriptions: ReturnType<typeof subscribe>[] = [];
 
 beforeAll(async () => {
   await assertBookingTestDatabase();
   const passwordHash = await bcrypt.hash('trip-test-password', 4);
   await prisma.user.createMany({
-    data: Object.values(ids).map(id => ({ id, email: `${id}@test.com`, passwordHash })),
+    data: Object.values(ids).map(id => ({ id, email: `${id}@test.com`, passwordHash, isAdmin: id === ids.admin })),
   });
   await prisma.car.createMany({
     data: carIds.map((id, index) => ({ id, name: id, hasLog: index !== 2 })),
   });
   agent = await loginAgent(`${ids.actor}@test.com`, 'trip-test-password');
+  adminAgent = await loginAgent(`${ids.admin}@test.com`, 'trip-test-password');
+  outsiderAgent = await loginAgent(`${ids.outsider}@test.com`, 'trip-test-password');
 });
 
 afterEach(async () => {
@@ -71,6 +75,12 @@ async function seedBooking(date = '2001-01-15', extra: {
 
 function payload(extra: object = {}) {
   return { carId: carIds[0], odo: 10000, distance: 50, cost: 75, userIds: [ids.actor], ...extra };
+}
+
+async function setSeriesBounds(start = '2001-01-15', end = '2001-01-16') {
+  await prisma.recurrence.update({
+    where: { id: prefix }, data: { recurringStartDate: start, recurringEndDate: end },
+  });
 }
 
 function listen(channel: string) {
@@ -146,6 +156,7 @@ describe('authoritative atomic trip booking linkage', () => {
   it.each([false, true])('uses explicit isMultiDay=%s for consecutive full-day entries', async isMultiDay => {
     const first = await seedBooking('2001-01-15', { recurrenceId: prefix, isMultiDay, startTime: 0, endTime: 1440 });
     const last = await seedBooking('2001-01-16', { recurrenceId: prefix, isMultiDay, startTime: 0, endTime: 1440 });
+    if (isMultiDay) await setSeriesBounds();
     const events = listen(`bookings:${ids.actor}`);
     const response = await agent.post('/api/v1/trips').send(payload({ bookingId: first.id }));
     expect(response.status).toBe(201);
@@ -157,8 +168,8 @@ describe('authoritative atomic trip booking linkage', () => {
       expect(event.data.bookings).toEqual([expect.objectContaining({
         recurrenceId: prefix, isMultiDay, logged: response.body.id,
         recurrence: {
-          id: prefix, isMultiDay, recurringStartDate: '2001-01-01',
-          recurringEndDate: '2001-12-31', recurringDays: [0, 1, 2, 3, 4, 5, 6],
+          id: prefix, isMultiDay, recurringStartDate: isMultiDay ? '2001-01-15' : '2001-01-01',
+          recurringEndDate: isMultiDay ? '2001-01-16' : '2001-12-31', recurringDays: [0, 1, 2, 3, 4, 5, 6],
         },
       })]);
     }
@@ -171,6 +182,7 @@ describe('authoritative atomic trip booking linkage', () => {
     const last = await seedBooking('2001-01-16', {
       recurrenceId: prefix, isMultiDay: null, startTime: 0, endTime: 1440,
     });
+    if (isMultiDay) await setSeriesBounds();
     const saved = await agent.post('/api/v1/bookings').send({
       date: '2001-01-15', carId: carIds[0], startTime: 0, endTime: 1440,
       existingBookingId: first.id, existingParentId: first.parentId,
@@ -252,6 +264,7 @@ describe('authoritative atomic trip booking linkage', () => {
         recurrenceId: prefix, isMultiDay: true, startTime: index === 0 ? 480 : 0, endTime: index === days - 1 ? 600 : 1440,
       }));
     }
+    await setSeriesBounds('2001-01-15', `2001-01-${14 + days}`);
     await seedBooking('2001-01-15', { startTime: 60, endTime: 120, byUserId: ids.other, userIds: [ids.other] });
     const since = new Date('2000-01-01T00:00:00Z');
     await prisma.dateCarBooking.updateMany({ where: { carId: carIds[0] }, data: { updatedAt: since } });
@@ -294,6 +307,7 @@ describe('authoritative atomic trip booking linkage', () => {
       recurrenceId: prefix, isMultiDay: true, endTime: 1440, logged: `${prefix}-historical-trip`,
     });
     const last = await seedBooking('2001-01-16', { recurrenceId: prefix, isMultiDay: true, startTime: 0 });
+    await setSeriesBounds();
     const response = await agent.post('/api/v1/trips').send(payload({
       bookingId: kind === 'selected' ? first.id : last.id,
     }));
@@ -306,6 +320,7 @@ describe('authoritative atomic trip booking linkage', () => {
   it('rolls back the created trip and every series update when one day cannot be claimed', async () => {
     const first = await seedBooking('2001-01-15', { recurrenceId: prefix, isMultiDay: true, endTime: 1440 });
     const booking = await seedBooking('2001-01-16', { recurrenceId: prefix, isMultiDay: true, startTime: 0 });
+    await setSeriesBounds();
     const parents = await prisma.dateCarBooking.findMany({
       where: { carId: carIds[0] }, orderBy: { id: 'asc' },
     });
@@ -346,10 +361,25 @@ describe('authoritative atomic trip booking linkage', () => {
     expect((await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } })).logged).toBeNull();
   });
 
-  it.each([{ odo: 10.5 }, { distance: 2.5 }, { cost: '75' }, { userIds: [ids.actor, ids.actor] }])(
+  it.each([
+    { odo: 10.5 }, { odo: 2147483648 }, { distance: 2.5 }, { distance: 2147483648 },
+    { cost: '75' }, { cost: -1 }, { userIds: [ids.actor, ids.actor] },
+  ])(
     'rejects malformed trip input %j', async extra => {
       expect((await agent.post('/api/v1/trips').send(payload(extra))).status).toBe(400);
       expect(await prisma.trip.count({ where: { carId: carIds[0] } })).toBe(0);
+    },
+  );
+
+  it.each([{ odo: 2147483648 }, { distance: -1 }, { distance: 1.5 }, { cost: -1 }])(
+    'rejects malformed trip updates %j without changing the saved trip', async extra => {
+      const created = await agent.post('/api/v1/trips').send(payload());
+      expect(created.status).toBe(201);
+      const response = await agent.put(`/api/v1/trips/${created.body.id}`).send(payload(extra));
+      expect(response.status).toBe(400);
+      expect(await prisma.trip.findUniqueOrThrow({ where: { id: created.body.id } })).toMatchObject({
+        odo: 10000, distance: 50, cost: 75,
+      });
     },
   );
 
@@ -367,6 +397,7 @@ describe('authoritative atomic trip booking linkage', () => {
   it('serializes simultaneous logging from different days of the same multiday journey', async () => {
     const first = await seedBooking('2001-01-15', { recurrenceId: prefix, isMultiDay: true, endTime: 1440 });
     const last = await seedBooking('2001-01-16', { recurrenceId: prefix, isMultiDay: true, startTime: 0 });
+    await setSeriesBounds();
     const responses = await Promise.all([first, last].map((booking, index) =>
       agent.post('/api/v1/trips').send(payload({ bookingId: booking.id, odo: 10000 + index })),
     ));
@@ -376,5 +407,89 @@ describe('authoritative atomic trip booking linkage', () => {
     for (const booking of [first, last]) {
       expect((await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } })).logged).toBe(success.body.id);
     }
+  });
+
+  it.each(['first', 'middle', 'last', 'invalid-middle', 'empty-final'] as const)(
+    'rejects a multi-day series with a missing or invalid %s segment', async missing => {
+      const days = [
+        { date: '2001-01-15', startTime: 480, endTime: 1440 },
+        { date: '2001-01-16', startTime: 0, endTime: 1440 },
+        { date: '2001-01-17', startTime: 0, endTime: 600 },
+      ];
+      const series = [];
+      for (const [index, day] of days.entries()) {
+        if (index === ['first', 'middle', 'last'].indexOf(missing)) continue;
+        series.push(await seedBooking(day.date, {
+          recurrenceId: prefix, isMultiDay: true,
+          startTime: missing === 'invalid-middle' && index === 1 ? 60 : day.startTime,
+          endTime: missing === 'empty-final' && index === 2 ? 0 : day.endTime,
+        }));
+      }
+      await setSeriesBounds('2001-01-15', '2001-01-17');
+      const trips = listen('trips');
+      const response = await agent.post('/api/v1/trips').send(payload({ bookingId: series[0].id }));
+      expect(response.status).toBe(409);
+      expect(await prisma.trip.count({ where: { carId: carIds[0] } })).toBe(0);
+      for (const booking of series) {
+        expect((await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } })).logged).toBeNull();
+      }
+      expect(trips()).toEqual([]);
+    },
+  );
+
+  it.each(['normal', 'admin'] as const)(
+    '%s deletion unlinks all days and publishes the committed changes', async route => {
+      const first = await seedBooking('2001-01-15', { recurrenceId: prefix, isMultiDay: true, endTime: 1440 });
+      const last = await seedBooking('2001-01-16', { recurrenceId: prefix, isMultiDay: true, startTime: 0 });
+      await setSeriesBounds();
+      const created = await agent.post('/api/v1/trips').send(payload({ bookingId: last.id }));
+      expect(created.status).toBe(201);
+      const trips = listen('trips');
+      const bookings = listen(`bookings:${ids.rider}`);
+      const response = route === 'normal'
+        ? await agent.delete(`/api/v1/trips/${created.body.id}`)
+        : await adminAgent.delete(`/api/v1/admin/trips/${created.body.id}`);
+      expect(response.status).toBe(route === 'normal' ? 200 : 204);
+      expect(await prisma.trip.findUnique({ where: { id: created.body.id } })).toBeNull();
+      for (const booking of [first, last]) {
+        expect((await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } })).logged).toBeNull();
+      }
+      expect(trips()).toEqual([{ event: 'remove', data: { id: created.body.id } }]);
+      expect(bookings()).toHaveLength(2);
+      expect(bookings().flatMap(event => event.data.bookings).filter((booking: { recurrenceId?: string }) =>
+        booking.recurrenceId === prefix).every((booking: { logged?: string }) => !booking.logged)).toBe(true);
+    },
+  );
+
+  it('rejects unauthorized and non-latest deletion on both routes', async () => {
+    const first = await agent.post('/api/v1/trips').send(payload());
+    const latest = await agent.post('/api/v1/trips').send(payload({ odo: 10050 }));
+    expect(first.status).toBe(201);
+    expect(latest.status).toBe(201);
+    expect((await outsiderAgent.delete(`/api/v1/trips/${latest.body.id}`)).status).toBe(403);
+    expect((await agent.delete(`/api/v1/trips/${first.body.id}`)).status).toBe(409);
+    expect((await adminAgent.delete(`/api/v1/admin/trips/${first.body.id}`)).status).toBe(409);
+    expect(await prisma.trip.count({ where: { carId: carIds[0] } })).toBe(2);
+  });
+
+  it('serializes deleting the latest trip with another trip being logged', async () => {
+    const first = await agent.post('/api/v1/trips').send(payload());
+    expect(first.status).toBe(201);
+    const [deleted, created] = await Promise.all([
+      agent.delete(`/api/v1/trips/${first.body.id}`),
+      agent.post('/api/v1/trips').send(payload({ odo: 10050 })),
+    ]);
+    expect(created.status).toBe(201);
+    expect([200, 409]).toContain(deleted.status);
+    expect(await prisma.trip.count({ where: { carId: carIds[0] } })).toBe(deleted.status === 200 ? 1 : 2);
+  });
+
+  it('refuses deletion when another trip has the same latest odometer reading', async () => {
+    const first = await agent.post('/api/v1/trips').send(payload());
+    await prisma.trip.create({
+      data: { carId: carIds[0], odo: 10000, distance: 1, cost: 1, byUserId: ids.actor },
+    });
+    expect((await agent.delete(`/api/v1/trips/${first.body.id}`)).status).toBe(409);
+    expect(await prisma.trip.count({ where: { carId: carIds[0] } })).toBe(2);
   });
 });

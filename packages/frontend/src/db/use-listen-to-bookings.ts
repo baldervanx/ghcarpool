@@ -8,7 +8,7 @@ import {
   format, startOfMonth, endOfMonth, addDays, addMonths, isBefore, parseISO,
 } from 'date-fns';
 import {
-  setBookingsLoading, setBookingsRange, addOrUpdateBooking, removeBooking,
+  setBookingsLoading, setBookingSyncReady, setBookingsRange, addOrUpdateBooking, removeBooking,
   replaceBookingsForMonth, setBookings, markMonthsLoaded, syncCatalogVersions,
 } from '@/store';
 import type { AppDispatch, AppStore, DateCarBooking } from '@/store';
@@ -68,12 +68,14 @@ export function useListenToBookings() {
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     let generation = 0;
+    let streamConnected = false;
     const logSyncTiming = new URLSearchParams(window.location.search).get('debugBookingSync') === '1';
     const pending = new Set<ReturnType<typeof beginBookingSnapshot>>();
     const { startDate, endDate } = defaultDateRange();
     const defaultMonths = monthKeysInRange(startDate, endDate);
     const observedMonths = new Set(store.getState().booking.bookings.map(booking => booking.date.slice(0, 7)));
     dispatch(setBookingsRange({ startDate, endDate }));
+    dispatch(setBookingSyncReady(false));
 
     const cached = defaultMonths.flatMap(month => bookingCacheRead(month)?.bookings ?? []);
     if (cached.length) dispatch(setBookings(cached));
@@ -104,10 +106,12 @@ export function useListenToBookings() {
           bookingCacheWrite(result.month, result.bookings, new Date().toISOString());
         }
         dispatch(markMonthsLoaded(results.map(result => result.month)));
+        if (streamConnected) dispatch(setBookingSyncReady(true));
       } catch (error) {
         cancelBookingSnapshot(snapshot);
         if (cancelled || current !== generation) return;
         console.error('[bookings] fullständig avstämning misslyckades:', error);
+        dispatch(setBookingSyncReady(false));
         refreshTimer = setTimeout(() => { void refresh(); }, 5000);
       } finally {
         pending.delete(snapshot);
@@ -119,7 +123,11 @@ export function useListenToBookings() {
       if (cancelled) return;
       const es = new EventSource(`${API_BASE}/bookings/stream`, { withCredentials: true });
       stream = es;
-      es.onopen = () => { void refresh(); };
+      es.onopen = () => {
+        streamConnected = true;
+        dispatch(setBookingSyncReady(false));
+        void refresh();
+      };
 
       const handle = (type: 'add' | 'update' | 'remove') => (message: MessageEvent) => {
         if (cancelled || stream !== es) return;
@@ -146,6 +154,8 @@ export function useListenToBookings() {
       es.onerror = error => {
         if (cancelled || stream !== es) return;
         console.error('[bookings] SSE error', error);
+        streamConnected = false;
+        dispatch(setBookingSyncReady(false));
         es.close();
         stream = undefined;
         generation++;
@@ -162,6 +172,7 @@ export function useListenToBookings() {
     openStream();
     return () => {
       cancelled = true;
+      dispatch(setBookingSyncReady(false));
       stream?.close();
       for (const snapshot of pending) cancelBookingSnapshot(snapshot);
       if (reconnectTimer) clearTimeout(reconnectTimer);

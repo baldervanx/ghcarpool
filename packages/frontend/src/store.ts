@@ -452,6 +452,7 @@ interface BookingState {
     bookings: DateCarBooking[];
     bookingsByDate: Record<string, DateCarBooking[]>; // Lookup map by date
     loading: boolean;
+    syncReady: boolean;
     range: Record<string, any>;
     /** Månader (format "yyyy-MM") som har laddats från backend sedan appen startades */
     loadedMonths: string[];
@@ -463,6 +464,7 @@ const initialState: BookingState = {
     bookings: [],
     bookingsByDate: {},
     loading: false,
+    syncReady: false,
     range: {},
     loadedMonths: [],
     loadingMonths: [],
@@ -493,6 +495,9 @@ const bookingSlice = createSlice({
         },
         setBookingsLoading: (state, action: PayloadAction<boolean>) => {
             state.loading = action.payload;
+        },
+        setBookingSyncReady: (state, action: PayloadAction<boolean>) => {
+            state.syncReady = action.payload;
         },
         addMultipleBookings: (state, action: PayloadAction<DateCarBooking[]>) => {
             state.bookings = mergeAndRemoveDuplicates(state.bookings, action.payload, "id");
@@ -605,6 +610,7 @@ export const {
     setBookings,
     setBookingsRange,
     setBookingsLoading,
+    setBookingSyncReady,
     addMultipleBookings,
     replaceBookingsForMonth,
     addOrUpdateBooking,

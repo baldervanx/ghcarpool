@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import prisma from '../db/prisma';
 import { requireAuth, requireAdmin } from '../middleware/auth';
+import { deleteLatestTrip, TripDeletionError } from '../services/delete-trip';
 import {
   serializeUser,
   serializeCar,
@@ -269,7 +270,13 @@ router.get('/trips', async (req: Request, res: Response) => {
 
 // DELETE /api/v1/admin/trips/:id
 router.delete('/trips/:id', async (req: Request, res: Response) => {
-  await prisma.trip.delete({ where: { id: req.params.id } });
+  try {
+    await deleteLatestTrip(req.params.id, { id: req.user!.id, isAdmin: true });
+  } catch (error) {
+    if (!(error instanceof TripDeletionError)) throw error;
+    res.status(error.httpStatus).json({ error: error.message });
+    return;
+  }
   res.status(204).end();
 });
 

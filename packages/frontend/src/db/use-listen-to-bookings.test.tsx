@@ -88,6 +88,7 @@ describe('booking stream reconciliation', () => {
     const connected = deferred<BookingsResponse>();
     vi.spyOn(bookingsApi, 'list').mockReturnValueOnce(initial.promise).mockReturnValueOnce(connected.promise);
     const { unmount } = renderHook(() => useListenToBookings(), { wrapper });
+    expect(store.getState().booking.syncReady).toBe(false);
     const stream = FakeEventSource.instances[0];
     const updated = { ...booking('changed', date), updatedAt: '2031-02-01T00:00:00Z' };
     act(() => {
@@ -100,6 +101,7 @@ describe('booking stream reconciliation', () => {
       await connected.promise;
     });
     await act(async () => { initial.resolve(response([booking('deleted', date)])); await initial.promise; });
+    expect(store.getState().booking.syncReady).toBe(true);
     expect(store.getState().booking.bookings.filter(item => item.date === date)).toEqual([updated]);
     expect(bookingCacheRead(month)?.bookings).toEqual([updated]);
     unmount();
@@ -117,9 +119,11 @@ describe('booking stream reconciliation', () => {
     expect(store.getState().booking.bookings.filter(item => item.date === date)).toEqual([booking('before', date)]);
     act(() => {
       FakeEventSource.instances[0].onerror?.(new Event('error'));
+      expect(store.getState().booking.syncReady).toBe(false);
       vi.advanceTimersByTime(5000);
     });
     await act(async () => { FakeEventSource.instances[1].open(); });
+    expect(store.getState().booking.syncReady).toBe(true);
     expect(store.getState().booking.bookings.filter(item => item.date === date)).toEqual([booking('after', date)]);
     act(() => FakeEventSource.instances[1].onerror?.(new Event('error')));
     unmount();

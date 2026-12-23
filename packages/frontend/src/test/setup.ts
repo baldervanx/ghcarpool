@@ -9,6 +9,8 @@ afterAll(()   => server.close());
 
 // ── Crypto polyfill ───────────────────────────────────────────────────────────
 const g = globalThis as Record<string, unknown>;
+g.__APP_BUILD_ID__ = 'test-build';
+g.__APP_VERSION_CHECK_ENABLED__ = false;
 if (!(g.crypto as any)?.randomUUID) {
   g.crypto = {
     ...(g.crypto as object),

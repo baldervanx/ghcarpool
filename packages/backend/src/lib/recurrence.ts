@@ -20,6 +20,26 @@ export function isRecurringDays(value: unknown): value is number[] {
     && new Set(value).size === value.length;
 }
 
+export function isCompleteMultiDayRecurrence(
+  recurrence: Pick<RecurrenceMetadata, 'recurringStartDate' | 'recurringEndDate'>,
+  bookings: { parent: { date: string }; startTime: number; endTime: number }[],
+): boolean {
+  const { recurringStartDate: start, recurringEndDate: end } = recurrence;
+  if (!isCalendarDate(start) || !isCalendarDate(end) || start >= end) return false;
+  const startMs = Date.parse(`${start}T00:00:00Z`);
+  const days = (Date.parse(`${end}T00:00:00Z`) - startMs) / 86_400_000 + 1;
+  if (bookings.length !== days) return false;
+  const ordered = [...bookings].sort((a, b) => a.parent.date.localeCompare(b.parent.date));
+  return ordered.every((booking, index) =>
+    isCalendarDate(booking.parent.date) &&
+    Date.parse(`${booking.parent.date}T00:00:00Z`) === startMs + index * 86_400_000 &&
+    Number.isInteger(booking.startTime) && Number.isInteger(booking.endTime) &&
+    booking.startTime >= 0 && booking.startTime < booking.endTime && booking.endTime <= 1440 &&
+    (index === 0 || booking.startTime === 0) &&
+    (index === ordered.length - 1 || booking.endTime === 1440),
+  );
+}
+
 export function recurrenceWeekday(date: string): number {
   return (new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7;
 }

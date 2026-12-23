@@ -139,6 +139,22 @@ function listen(userId: string) {
 
 describe('atomic booking mutations', () => {
   it.each([
+    { startTime: -1 }, { startTime: 0.5 }, { endTime: 1441 }, { endTime: 1440.5 },
+    { startTime: 1440, endTime: 1440 }, { distance: -1 }, { distance: 1.5 }, { distance: 2147483648 },
+  ])('rejects invalid booking times or distance %j without writes', async extra => {
+    const response = await actor.post('/api/v1/bookings').send(createPayload(extra));
+    expect(response.status).toBe(400);
+    expect(await prisma.dateCarBooking.count({ where: { carId: carIds[0] } })).toBe(0);
+  });
+
+  it('accepts a full day and a zero distance', async () => {
+    const response = await actor.post('/api/v1/bookings').send(createPayload({
+      startTime: 0, endTime: 1440, distance: 0,
+    }));
+    expect(response.status).toBe(201);
+  });
+
+  it.each([
     { recurringStartDate: undefined, recurringEndDate: undefined, recurringDays: undefined },
     { recurringStartDate: undefined },
     { recurringEndDate: undefined },

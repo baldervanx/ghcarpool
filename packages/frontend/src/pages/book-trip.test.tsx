@@ -2,7 +2,7 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Provider } from 'react-redux';
 import { MemoryRouter } from 'react-router-dom';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/mocks';
 import store, {
@@ -233,6 +233,20 @@ describe('BookTrip scenarios', () => {
     });
   });
 
+  it('rejects a multi-day booking with an empty final day before sending any writes', async () => {
+    const calls = captureBookingRequests();
+    render(<Provider store={store}><MemoryRouter><BookTrip /></MemoryRouter></Provider>);
+    const page = new BookTripPage();
+    await page.toggleMultiDay();
+    await page.selectStart('08', '00');
+    await page.selectEnd('00', '00');
+    await page.setEndDate(format(addDays(new Date(), 1), 'yyyy-MM-dd'));
+    await page.setDistance('10');
+    await page.submit();
+    expect(await screen.findByText('En flerdagsbokning måste sluta efter 00:00 på slutdagen.')).toBeInTheDocument();
+    expect(calls).toHaveLength(0);
+  });
+
   it('edits an existing booking and updates distance via REST', async () => {
     // book-trip använder POST /bookings (upsert) även vid edit
     const postCalls = captureBookingRequests();
@@ -263,6 +277,22 @@ describe('BookTrip scenarios', () => {
     expect(postCalls.length).toBeGreaterThanOrEqual(1);
     expect((postCalls[postCalls.length - 1] as any).distance).toBe(15);
     expect((postCalls[postCalls.length - 1] as any).endTime).toBe(600);
+  });
+
+  it('keeps unsaved edits when booking data is refreshed', async () => {
+    const calls = captureBookingRequests();
+    const existing = buildExistingSingle(format(new Date(), 'yyyy-MM-dd'));
+    store.dispatch(setBookings([existing]));
+    render(<Provider store={store}><MemoryRouter initialEntries={[{
+      pathname: '/book-trip', state: { parent_id: existing.id, booking_id: existing.bookings[0].id },
+    }]}><BookTrip /></MemoryRouter></Provider>);
+
+    const page = new BookTripPage();
+    await page.setDistance('15');
+    act(() => { store.dispatch(setBookings([{ ...existing, bookings: [...existing.bookings] }])); });
+    await page.submit();
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]).toMatchObject({ distance: 15 });
   });
 
   it('edits an unlogged past booking without forcing its date to today', async () => {
@@ -356,6 +386,38 @@ describe('BookTrip scenarios', () => {
     expect(calls.map(call => (call as { existingBookingId: string }).existingBookingId))
       .toEqual(['part-0', 'part-1', 'part-2']);
     expect(calls.every(call => (call as { isMultiDay: boolean }).isMultiDay)).toBe(true);
+  });
+
+  it('finishes loading a series despite booking updates and blocks deletion while loading', async () => {
+    const start = format(new Date(), 'yyyy-MM-dd');
+    const end = format(addDays(new Date(), 1), 'yyyy-MM-dd');
+    const recurrence = { id: 'multi', isMultiDay: true, recurringStartDate: start, recurringEndDate: end, recurringDays: [] };
+    const series = [start, end].map((date, index) => {
+      const entry = buildExistingSingle(date);
+      entry.id = `delayed-${index}`;
+      entry.bookings[0] = {
+        ...entry.bookings[0], id: `delayed-part-${index}`, recurrenceId: 'multi', recurrence,
+        startTime: index === 0 ? 480 : 0, endTime: index === 0 ? 1440 : 600,
+        distance: index === 0 ? 0 : 50,
+      };
+      return entry;
+    });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    server.use(http.get('/api/v1/bookings', async () => {
+      await pending;
+      return HttpResponse.json({ bookings: series });
+    }));
+    store.dispatch(setBookings([series[0]]));
+    render(<Provider store={store}><MemoryRouter initialEntries={[{
+      pathname: '/book-trip', state: { parent_id: series[0].id, booking_id: series[0].bookings[0].id },
+    }]}><BookTrip /></MemoryRouter></Provider>);
+    expect(screen.getByRole('button', { name: 'Radera bokning' })).toBeDisabled();
+    act(() => { store.dispatch(setBookings([{ ...series[0], bookings: [...series[0].bookings] }])); });
+    await act(async () => { release(); await pending; });
+    await waitFor(() => expect(screen.getByRole('spinbutton')).toHaveValue(50));
+    expect(screen.getByRole('checkbox', { name: 'Flerdagars' })).toBeChecked();
+    expect(screen.getByRole('button', { name: 'Radera bokning' })).toBeEnabled();
   });
 
   it('requires an explicit series type before saving unresolved legacy recurrence metadata', async () => {

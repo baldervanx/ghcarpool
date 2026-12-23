@@ -63,6 +63,7 @@ const BookTrip = () => {
   const [recurrenceLoading, setRecurrenceLoading] = useState(false);
   const [completeRecurrenceBookings, setCompleteRecurrenceBookings] = useState<DateCarBooking[]>([]);
   const recurrenceRequest = useRef(0);
+  const initializedBooking = useRef<string | null>(null);
   const availableBookings = Array.from(new Map([
     ...completeRecurrenceBookings.map(entry => [entry.id, entry] as const),
     ...bookings.map(entry => [entry.id, entry] as const),
@@ -77,18 +78,24 @@ const BookTrip = () => {
   const [isComitting, setIsComitting] = useState(false);
   const [bookingToSwap, setBookingToSwap] = useState<Booking>(null);
 
-  useEffect(() => {
+  useEffect(() => () => {
     recurrenceRequest.current++;
-    setRecurrenceLoading(false);
-    setCompleteRecurrenceBookings([]);
+    initializedBooking.current = null;
+  }, [location.state]);
+
+  useEffect(() => {
     if (location.state?.parent_id) {
       const {parent_id, booking_id} = location.state;
+      const key = JSON.stringify([parent_id, booking_id]);
+      if (initializedBooking.current === key) return;
       const dateCarBooking = bookings.find(dcb => dcb.id === parent_id);
 
       if (dateCarBooking) {
         const bookingData = dateCarBooking.bookings.find(b => b.id === booking_id);
 
         if (bookingData) {
+          initializedBooking.current = key;
+          setCompleteRecurrenceBookings([]);
           setExistingBooking(booking_id);
           setStoredDateCarBooking(dateCarBooking);
           setIsEditing(true);
@@ -113,14 +120,17 @@ const BookTrip = () => {
         }
       }
     } else if (location.state?.car) {
+      if (initializedBooking.current === 'new') return;
+      initializedBooking.current = 'new';
       const {car, date} = location.state;
       dispatch(setSelectedCar(car));
       setBookingDate(format(date, 'yyyy-MM-dd'));
       dispatch(setSelectedUsers([user.user_id]));
     } else {
+      if (initializedBooking.current === 'new') return;
+      initializedBooking.current = 'new';
       dispatch(setSelectedUsers([user.user_id]));
     }
-    return () => { recurrenceRequest.current++; };
   }, [location.state, bookings, user.user_id]);
 
   const fetchRecurrenceData = async (rId: string, carId: string) => {
@@ -446,6 +456,10 @@ const BookTrip = () => {
     try {
       setIsComitting(true);
       if (!isEditing || (!recurrenceId && !existingBooking)) return;
+      if (recurrenceId && (recurrenceLoading || !recurrenceTypeResolved)) {
+        setAlerts([{ type: 'error', message: 'Bokningsserien måste vara färdigladdad innan den kan raderas.' }]);
+        return;
+      }
       if (!await confirmChangeByOther("delete")) return;
 
       if (recurrenceId && !single) {
@@ -534,6 +548,9 @@ const BookTrip = () => {
 
     if (isMultiDay && !recurringEndDate) {
       validations.push({ type: 'error', message: 'Välj slutdatum för flerdags bokning' });
+    }
+    if (isMultiDay && bookingEndTime === '00:00') {
+      validations.push({ type: 'error', message: 'En flerdagsbokning måste sluta efter 00:00 på slutdagen.' });
     }
     if (((isRecurring || isMultiDay) && recurringEndDate < bookingDate) ||
       (isMultiDay && recurringEndDate === bookingDate)) {
@@ -863,7 +880,7 @@ const BookTrip = () => {
                 <Button
                     variant="destructive"
                     onClick={() => deleteBooking(false)}
-                    disabled={isComitting}
+                    disabled={isComitting || recurrenceLoading || !recurrenceTypeResolved}
                     className="w-full mt-2"
                 >
                   Radera alla
@@ -871,7 +888,7 @@ const BookTrip = () => {
                 <Button
                     variant="destructive"
                     onClick={() => deleteBooking(true)}
-                    disabled={isComitting}
+                    disabled={isComitting || recurrenceLoading || !recurrenceTypeResolved}
                     className="w-full mt-2"
                 >
                   Radera vald
@@ -883,7 +900,7 @@ const BookTrip = () => {
               <Button
                   variant="destructive"
                   onClick={() => deleteBooking(false)}
-                  disabled={isComitting}
+                  disabled={isComitting || recurrenceLoading || !recurrenceTypeResolved}
                   className="w-full mt-2"
               >
                 Radera bokning

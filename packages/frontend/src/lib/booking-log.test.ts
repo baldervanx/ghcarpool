@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Booking, Car, DateCarBooking } from '@/store';
-import { getLogBookings, getPrecedingUnloggedBooking, getRecentLogBookings, hasBookingEnded } from './booking-log';
+import { getLogBookings, getPrecedingUnloggedBooking, getRecentLogBookings, hasBookingEnded, selectBookingToLog } from './booking-log';
 
 const cars: Car[] = [
   { id: 'c1', name: 'Bil ett', range: 100, order: 1, hasLog: true },
@@ -15,6 +15,80 @@ function day(date: string, bookings: Booking[], car = 'c1'): DateCarBooking {
 }
 
 describe('booking log selection', () => {
+  it('selects the first unlogged booking after the latest logged booking for the car', () => {
+    const days = [
+      day('2026-10-09', [booking('stale')]),
+      day('2026-10-10', [booking('next', 600, 660), { ...booking('logged'), logged: 'trip' }, booking('later', 700, 800)]),
+      day('2026-10-11', [booking('other')], 'c2'),
+    ];
+    expect(selectBookingToLog(days, cars[0], now).booking?.id).toBe('next');
+    expect(selectBookingToLog(days.slice(0, 2).map(d => ({
+      ...d, bookings: d.bookings.filter(b => b.id === 'stale' || b.id === 'logged'),
+    })), cars[0], now).booking).toBeNull();
+  });
+
+  it('uses the oldest booking in the inclusive fourteen-day window when none are logged', () => {
+    const days = [
+      day('2026-09-26', [booking('too-old')]),
+      day('2026-09-27', [booking('oldest')]),
+      day('2026-10-11', [booking('today')]),
+      day('2026-10-12', [booking('future')]),
+    ];
+    expect(selectBookingToLog(days, cars[0], now).booking?.id).toBe('oldest');
+  });
+
+  it('treats 24:00 and 00:00 on the following day as the same instant', () => {
+    const days = [
+      day('2026-10-09', [{ ...booking('logged', 1200, 1440), logged: 'trip' }]),
+      day('2026-10-10', [booking('same-time', 0, 0), booking('later', 0, 60)]),
+    ];
+    expect(selectBookingToLog(days, cars[0], now).booking?.id).toBe('later');
+  });
+
+  it('counts a multi-day series on its last day, including logged earlier segments', () => {
+    const recurrence = {
+      id: 'multi', isMultiDay: true, recurringStartDate: '2026-10-08',
+      recurringEndDate: '2026-10-10', recurringDays: [],
+    };
+    const days = [
+      day('2026-10-08', [{ ...booking('first', 600, 1440), recurrenceId: 'multi', recurrence, logged: 'trip' }]),
+      day('2026-10-09', [{ ...booking('middle', 0, 1440), recurrenceId: 'multi', recurrence }, booking('stale')]),
+      day('2026-10-10', [{ ...booking('last', 0, 600), recurrenceId: 'multi', recurrence }, booking('next', 600, 660)]),
+    ];
+    expect(selectBookingToLog(days, cars[0], now).booking?.id).toBe('next');
+    expect(selectBookingToLog(days.map(d => ({
+      ...d, bookings: d.bookings.map(b => ({ ...b, logged: undefined })),
+    })), cars[0], now).booking?.id).toBe('stale');
+  });
+
+  it('does not automatically select a booking that has not started today', () => {
+    const days = [day('2026-10-11', [booking('future', 601, 660)])];
+    expect(selectBookingToLog(days, cars[0], now).booking).toBeNull();
+    expect(selectBookingToLog(days, cars[0], new Date(2026, 9, 11, 10, 1)).booking?.id).toBe('future');
+  });
+
+  it.each([undefined, null, {
+    id: 'unknown', isMultiDay: null, recurringStartDate: '2026-10-10',
+    recurringEndDate: '2026-10-11', recurringDays: [],
+  }])('refuses automatic selection with missing or unknown series metadata', recurrence => {
+    const days = [day('2026-10-10', [{ ...booking('unknown'), recurrenceId: 'unknown', recurrence }])];
+    expect(selectBookingToLog(days, cars[0], now)).toMatchObject({ booking: null, error: expect.stringMatching(/metadata/) });
+  });
+
+  it('refuses to suggest a later booking if a multi-day series has lost its final day', () => {
+    const recurrence = {
+      id: 'multi', isMultiDay: true, recurringStartDate: '2026-10-08',
+      recurringEndDate: '2026-10-10', recurringDays: [],
+    };
+    const days = [
+      day('2026-10-08', [{ ...booking('first', 600, 1440), recurrenceId: 'multi', recurrence }]),
+      day('2026-10-11', [booking('later')]),
+    ];
+    expect(selectBookingToLog(days, cars[0], now)).toMatchObject({
+      booking: null, error: expect.stringMatching(/slutdag/),
+    });
+  });
+
   it('sorts history chronologically and attaches authoritative container IDs', () => {
     const entries = getRecentLogBookings(getLogBookings([
       day('2026-10-11', [booking('today')]),

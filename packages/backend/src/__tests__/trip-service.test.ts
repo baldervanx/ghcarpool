@@ -138,6 +138,33 @@ describe('getTripLoggingContext', () => {
 });
 
 describe('evaluateTripLog', () => {
+  it('rejects an incomplete multi-day series in the operations flow', async () => {
+    const seriesId = 'TSVCINCOMPLETE';
+    const start = addCalendarDays(today, -7);
+    const end = addCalendarDays(today, -5);
+    await prisma.recurrence.create({
+      data: { id: seriesId, isMultiDay: true, recurringStartDate: start, recurringEndDate: end, recurringDays: [] },
+    });
+    const first = await prisma.dateCarBooking.create({ data: { carId, date: start } });
+    const last = await prisma.dateCarBooking.create({ data: { carId, date: end } });
+    const firstBooking = await prisma.booking.create({
+      data: { parentId: first.id, recurrenceId: seriesId, startTime: 480, endTime: 1440, byUserId: actor.userId,
+        users: { create: { userId: actor.userId } } },
+    });
+    await prisma.booking.create({
+      data: { parentId: last.id, recurrenceId: seriesId, startTime: 0, endTime: 600, byUserId: actor.userId,
+        users: { create: { userId: actor.userId } } },
+    });
+    try {
+      await expect(prisma.$transaction(tx =>
+        evaluateTripLog(tx, actor, { carId, bookingId: firstBooking.id, odo: 50040 })))
+        .rejects.toMatchObject({ code: 'INVALID_RECURRENCE', httpStatus: 409 });
+    } finally {
+      await prisma.dateCarBooking.deleteMany({ where: { id: { in: [first.id, last.id] } } });
+      await prisma.recurrence.delete({ where: { id: seriesId } });
+    }
+  });
+
   it('computes odometer, distance and cost from final digits and the linked booking', async () => {
     const evaluation = await prisma.$transaction(tx =>
       evaluateTripLog(tx, actor, { carId, bookingId: startedBookingId, finalDigits: '30' }));

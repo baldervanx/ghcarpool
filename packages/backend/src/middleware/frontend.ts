@@ -39,7 +39,7 @@ export function frontendMiddleware(directory = defaultDirectory): express.Router
       const relative = path.relative(directory, file);
       res.setHeader('Cache-Control', relative.startsWith(`assets${path.sep}`)
         ? 'public, max-age=31536000, immutable'
-        : 'no-cache');
+        : relative === 'version.json' || relative === 'index.html' ? 'no-store' : 'no-cache');
     },
   }));
   router.get('*', (req, res, next) => {
@@ -49,7 +49,7 @@ export function frontendMiddleware(directory = defaultDirectory): express.Router
         || /^\/assets(?:\/|$)/i.test(urlPath)) {
       return next();
     }
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-store');
     res.sendFile(index);
   });
   return router;

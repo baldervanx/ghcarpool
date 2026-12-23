@@ -20,6 +20,8 @@ import store, {
   setUsers,
   setTrips,
   setBookings,
+  setBookingSyncReady,
+  markMonthsLoaded,
   fetchSettings,
 } from '@/store';
 import { RegisterTrip } from './register-trip';
@@ -44,6 +46,10 @@ function seedStore(opts: { editMode?: boolean } = {}) {
   store.dispatch(setSelectedUsers(['u1']));
   store.dispatch(setTrips(TEST_TRIPS as any));
   store.dispatch(setBookings([]));
+  store.dispatch(markMonthsLoaded([
+    '2026-09', '2026-10', format(new Date(), 'yyyy-MM'), format(addDays(new Date(), -14), 'yyyy-MM'),
+  ]));
+  store.dispatch(setBookingSyncReady(true));
 }
 
 // Initialisera settings en gång för alla tester
@@ -181,6 +187,33 @@ describe('RegisterTrip', () => {
     expect((putCalls[0] as any).id).toBe('t1'); // senaste trip = t1
   });
 
+  it('deletes the latest trip only after confirmation', async () => {
+    const calls: string[] = [];
+    server.use(http.delete('/api/v1/trips/:id', ({ params }) => {
+      calls.push(String(params.id));
+      return HttpResponse.json({ id: params.id });
+    }));
+    renderPage();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Redigera din senaste resa/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Radera loggning' }));
+    expect(await screen.findByRole('alertdialog', { name: 'Radera senaste loggningen?' })).toBeInTheDocument();
+    expect(calls).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'OK' }));
+    await waitFor(() => expect(navMock).toHaveBeenCalledWith('/trip-log'));
+    expect(calls).toEqual(['t1']);
+  });
+
+  it('shows deletion failures without navigating away', async () => {
+    server.use(http.delete('/api/v1/trips/:id', () =>
+      HttpResponse.json({ error: 'Endast bilens senaste loggning kan raderas' }, { status: 409 })));
+    renderPage();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Redigera din senaste resa/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Radera loggning' }));
+    fireEvent.click(screen.getByRole('button', { name: 'OK' }));
+    expect(await screen.findByText('Endast bilens senaste loggning kan raderas')).toBeInTheDocument();
+    expect(navMock).not.toHaveBeenCalled();
+  });
+
   it.each([
     { daysAgo: 0, userId: 'u2', logged: undefined, warns: true },
     { daysAgo: 1, userId: 'u2', logged: undefined, warns: true },
@@ -252,6 +285,78 @@ describe('RegisterTrip', () => {
     expect(calls[0]).toMatchObject({ bookingId: 'old', parentId: 'old-parent', userIds: ['u2'] });
   });
 
+  it('proposes the first unlogged booking after the latest logged booking', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 9, 11, 12));
+    const make = (id: string, startTime: number, endTime: number, logged?: string) => ({
+      id, startTime, endTime, logged, users: [{ id: 'u1' }], byUser: { id: 'u1' }, distance: 25, destination: '',
+    });
+    store.dispatch(setBookings([
+      { id: 'older', date: '2026-10-09', car: { id: 'c1' }, bookings: [make('stale', 480, 540)] },
+      { id: 'recent', date: '2026-10-10', car: { id: 'c1' }, bookings: [
+        make('logged', 480, 540, 'trip'), make('next', 600, 660), make('later', 700, 800),
+      ] },
+    ]));
+    renderPage();
+    expect(screen.getByRole('checkbox', { name: /För bokning.*11:00/ })).toBeChecked();
+  });
+
+  it('warns when opening a different explicit booking from home', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 9, 11, 12));
+    const booking = {
+      id: 'stale', parent_id: 'older', car: { id: 'c1' }, date: '2026-10-09',
+      users: [{ id: 'u1' }], byUser: { id: 'u1' }, startTime: 480, endTime: 540, distance: 25, destination: '',
+    };
+    store.dispatch(setBookings([
+      { id: 'older', date: booking.date, car: booking.car, bookings: [booking] },
+      { id: 'recent', date: '2026-10-10', car: booking.car, bookings: [
+        { ...booking, id: 'logged', logged: 'trip' }, { ...booking, id: 'next', startTime: 600, endTime: 660 },
+      ] },
+    ]));
+    renderPage({ booking });
+    expect(screen.getByRole('checkbox', { name: /För bokning.*09:00/ })).toBeChecked();
+    expect(screen.getByText(/inte nästa bokning i kronologisk ordning/)).toBeInTheDocument();
+  });
+
+  it('blocks saving when series metadata is missing', () => {
+    const booking = { ...otherUserBooking(), recurrenceId: 'unknown' };
+    store.dispatch(setBookings([{
+      id: booking.parent_id, date: booking.date, car: booking.car, bookings: [booking],
+    }]));
+    renderPage();
+    fireEvent.change(screen.getByLabelText('Sista siffror'), { target: { value: '7225' } });
+    expect(screen.getByText(/seriens typ eller metadata saknas/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Spara resa' })).toBeDisabled();
+  });
+
+  it('does not propose or save a booking until the live snapshot is reconciled', () => {
+    const booking = otherUserBooking();
+    store.dispatch(setBookings([{
+      id: booking.parent_id, date: booking.date, car: booking.car, bookings: [booking],
+    }]));
+    store.dispatch(setBookingSyncReady(false));
+    renderPage();
+    fireEvent.change(screen.getByLabelText('Sista siffror'), { target: { value: '7225' } });
+    expect(screen.getByText(/Bokningslistan är inte synkroniserad/)).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /För bokning/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Spara resa' })).toBeDisabled();
+    act(() => { store.dispatch(setBookingSyncReady(true)); });
+    expect(screen.getByRole('checkbox', { name: /För bokning/ })).toBeChecked();
+  });
+
+  it('keeps a manual participant choice across clock ticks with an automatic suggestion', () => {
+    vi.useFakeTimers();
+    const booking = otherUserBooking();
+    store.dispatch(setBookings([{
+      id: booking.parent_id, date: booking.date, car: booking.car, bookings: [booking],
+    }]));
+    renderPage();
+    act(() => { store.dispatch(setSelectedUsers(['u1'])); });
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(store.getState().user.selectedUsers).toEqual(['u1']);
+  });
+
   it('resets confirmation when switching away from a car and back', () => {
     renderPage({ booking: otherUserBooking() });
     fireEvent.click(screen.getByRole('checkbox', { name: confirmationLabel }));
@@ -264,13 +369,16 @@ describe('RegisterTrip', () => {
 
   it('requires a fresh confirmation after unlinking and relinking the booking', () => {
     renderPage({ booking: otherUserBooking() });
+    expect(store.getState().user.selectedUsers).toEqual(['u2']);
     fireEvent.change(screen.getByLabelText('Sista siffror'), { target: { value: '7225' } });
     fireEvent.click(screen.getByRole('checkbox', { name: confirmationLabel }));
     const linked = screen.getByRole('checkbox', { name: /För bokning/ });
     fireEvent.click(linked);
     expect(screen.queryByRole('checkbox', { name: confirmationLabel })).not.toBeInTheDocument();
+    expect(store.getState().user.selectedUsers).toEqual(['u1']);
     expect(screen.getByRole('button', { name: 'Spara resa' })).toBeEnabled();
     fireEvent.click(linked);
+    expect(store.getState().user.selectedUsers).toEqual(['u2']);
     expect(screen.getByRole('checkbox', { name: confirmationLabel })).not.toBeChecked();
     expect(screen.getByRole('button', { name: 'Spara resa' })).toBeDisabled();
   });
@@ -296,6 +404,18 @@ describe('RegisterTrip', () => {
       ]));
     });
     expect(screen.getByRole('checkbox', { name: confirmationLabel })).toBeChecked();
+  });
+
+  it('does not overwrite manual participants when the same booking receives an update', () => {
+    const booking = otherUserBooking();
+    const container = { id: booking.parent_id, date: booking.date, car: booking.car, bookings: [booking] };
+    store.dispatch(setBookings([container]));
+    renderPage({ booking });
+    act(() => { store.dispatch(setSelectedUsers(['u1'])); });
+    act(() => {
+      store.dispatch(setBookings([{ ...container, bookings: [{ ...booking, destination: 'Updated' }] }]));
+    });
+    expect(store.getState().user.selectedUsers).toEqual(['u1']);
   });
 
   it('resets confirmation after switching to edit mode and back', () => {

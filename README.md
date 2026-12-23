@@ -35,6 +35,16 @@ Bekräftelsen återställs när du byter bokning, bil eller användare, ändrar
 bokningskopplingen eller växlar redigeringsläge.
 Bekräftelser för avvikande eller ovanligt lång körsträcka finns kvar.
 
+Vid ny loggning föreslås den första ologgade bokningen efter bilens senaste
+loggade bokning inom de senaste 14 dagarna. Om ingen bokning är loggad under
+perioden föreslås den äldsta. En bokning som ännu inte börjat föreslås inte.
+En manuellt vald bokning som inte är det kronologiska förslaget markeras med
+en varning. Loggning stoppas om nödvändig seriemetadata saknas.
+
+Den senaste loggningen kan raderas av den som registrerat den eller av en
+administratör. Servern kontrollerar att den fortfarande är den senaste och
+frigör dess bokningskopplingar atomiskt.
+
 ---
 
 ## Kom igång — Docker (rekommenderas)
@@ -82,7 +92,9 @@ Appen kör som användaren `node`, med HTTP på port `3001` inuti containern.
 Frontend byggs med `VITE_API_URL=/api/v1`; frontend och API använder samma publika origin.
 Express serverar statiska filer efter API-routes och erbjuder SPA-fallback endast för
 GET/HEAD-navigation som accepterar HTML. `/api`, `/health`, saknade assets och andra
-filnamn returnerar aldrig SPA:n. `index.html` revalideras; Vite-assets cachas immutable.
+filnamn returnerar aldrig SPA:n. HTML och `version.json` serveras med `no-store`;
+Vite-assets cachas immutable. Varje bygge får ett nytt versions-ID. Startsidan
+kontrollerar efter en uppdatering och erbjuder en manuell omladdning.
 Saknad frontend-build stoppar produktionsstarten med ett tydligt fel.
 
 **Migrationer:** Vanliga starter och omstarter ändrar inte schema. Kör ovanstående

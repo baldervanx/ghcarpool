@@ -139,12 +139,13 @@ router.post('/', async (req: Request, res: Response) => {
     res.status(400).json({ error: 'Obligatoriska fält saknas: date, carId, userIds' });
     return;
   }
-  if (typeof startTime !== 'number' || typeof endTime !== 'number') {
-    res.status(400).json({ error: 'startTime och endTime måste vara tal (minuter från midnatt)' });
+  if (!Number.isInteger(startTime) || !Number.isInteger(endTime)
+    || startTime < 0 || endTime > 1440 || endTime <= startTime) {
+    res.status(400).json({ error: 'Tiderna måste anges i hela minuter mellan 00:00 och 24:00 och sluttiden måste vara senare än starttiden' });
     return;
   }
-  if (endTime <= startTime) {
-    res.status(400).json({ error: 'endTime måste vara större än startTime' });
+  if (!Number.isInteger(distance) || distance < 0 || distance > 2147483647) {
+    res.status(400).json({ error: 'Sträckan måste vara ett icke-negativt heltal inom databasens intervall' });
     return;
   }
   if (!isCalendarDate(date)) {

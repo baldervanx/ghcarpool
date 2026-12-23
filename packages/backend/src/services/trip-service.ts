@@ -1,7 +1,7 @@
 import type { Prisma } from '../generated/prisma/client';
 import type { CommandEvaluation, CommandExecution } from '../domain/contracts';
 import { bookingInclude, publishBookingParent, touchBookingParents } from '../lib/booking-events';
-import { lockRecurrences } from '../lib/recurrence';
+import { isCompleteMultiDayRecurrence, lockRecurrences } from '../lib/recurrence';
 import { serializeTrip } from '../lib/serializers';
 import { sendEvent } from '../lib/sse';
 import {
@@ -141,6 +141,9 @@ async function linkedBookings(tx: Prisma.TransactionClient, carId: string, booki
       throw new TripDomainError('INVALID_RECURRENCE', 'Bokningsserien omfattar flera fordon.', 409);
     }
     if (recurrence.isMultiDay) {
+      if (!isCompleteMultiDayRecurrence(recurrence, bookings)) {
+        throw new TripDomainError('INVALID_RECURRENCE', 'Flerdagarsbokningen är ofullständig eller har ogiltiga tider.', 409);
+      }
       return bookings.sort((a, b) =>
         a.parent.date.localeCompare(b.parent.date) || a.startTime - b.startTime || a.id.localeCompare(b.id));
     }

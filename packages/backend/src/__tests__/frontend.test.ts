@@ -13,6 +13,7 @@ beforeAll(() => {
   mkdirSync(path.join(directory, 'assets'));
   mkdirSync(path.join(directory, 'api'));
   writeFileSync(path.join(directory, 'index.html'), '<html>carpool SPA</html>');
+  writeFileSync(path.join(directory, 'version.json'), '{"id":"test-build"}');
   writeFileSync(path.join(directory, 'assets', 'app-hash.js'), 'console.log("app")');
   writeFileSync(path.join(directory, 'api', 'leak.html'), 'must not be served');
   writeFileSync(path.join(directory, 'health'), 'must not be served');
@@ -30,7 +31,7 @@ it.each(['/', '/login', '/register-trip', '/booking-overview?date=2026-10-11'])(
     expect(res.status).toBe(200);
     expect(res.type).toBe('text/html');
     expect(res.text).toContain('carpool SPA');
-    expect(res.headers['cache-control']).toBe('no-cache');
+    expect(res.headers['cache-control']).toBe('no-store');
   },
 );
 
@@ -48,10 +49,13 @@ it('serves built assets with immutable caching', async () => {
   expect(res.headers['cache-control']).toBe('public, max-age=31536000, immutable');
 });
 
-it('keeps index.html revalidatable', async () => {
+it('does not cache index.html or the version manifest', async () => {
   const res = await request(app).get('/index.html');
   expect(res.status).toBe(200);
-  expect(res.headers['cache-control']).toBe('no-cache');
+  expect(res.headers['cache-control']).toBe('no-store');
+  const version = await request(app).get('/version.json');
+  expect(version.body).toEqual({ id: 'test-build' });
+  expect(version.headers['cache-control']).toBe('no-store');
 });
 
 it('does not replace health JSON with the SPA', async () => {

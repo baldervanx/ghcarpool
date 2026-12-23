@@ -5,7 +5,8 @@ import { requireAuth } from '../middleware/auth';
 import { serializeTrip } from '../lib/serializers';
 import { subscribe, unsubscribe, sendEvent } from '../lib/sse';
 import { bookingInclude, touchBookingParents, publishBookingParent } from '../lib/booking-events';
-import { lockRecurrences } from '../lib/recurrence';
+import { isCompleteMultiDayRecurrence, lockRecurrences } from '../lib/recurrence';
+import { deleteLatestTrip, TripDeletionError } from '../services/delete-trip';
 
 const router = Router();
 router.use(requireAuth);
@@ -61,8 +62,8 @@ router.post('/', async (req: Request, res: Response) => {
     res.status(400).json({ error: 'odo, distance och cost måste vara tal' });
     return;
   }
-  if (odo <= 0 || distance <= 0) {
-    res.status(400).json({ error: 'odo och distance måste vara positiva' });
+  if (odo <= 0 || odo > 2147483647 || distance <= 0 || distance > 2147483647 || cost < 0) {
+    res.status(400).json({ error: 'odo och distance måste vara positiva heltal inom databasens intervall och cost får inte vara negativ' });
     return;
   }
   if ((bookingId !== undefined && (typeof bookingId !== 'string' || !bookingId))
@@ -110,7 +111,12 @@ router.post('/', async (req: Request, res: Response) => {
         if (recurrenceBookings.some(booking => booking.parent.carId !== carId)) {
           throw Object.assign(new Error('Bokningsserien omfattar flera fordon'), { httpStatus: 409 });
         }
-        if (recurrence.isMultiDay) bookingsToLog = recurrenceBookings;
+        if (recurrence.isMultiDay) {
+          if (!isCompleteMultiDayRecurrence(recurrence, recurrenceBookings)) {
+            throw Object.assign(new Error('Flerdagarsbokningen är ofullständig eller har ogiltiga tider'), { httpStatus: 409 });
+          }
+          bookingsToLog = recurrenceBookings;
+        }
       }
       if (bookingsToLog.some(booking => booking.logged)) {
         throw Object.assign(new Error('Bokningen är redan loggad'), { httpStatus: 409 });
@@ -177,6 +183,14 @@ router.put('/:id', async (req: Request, res: Response) => {
   const { odo, distance, cost, comment, userIds } = req.body as {
     odo: number; distance: number; cost: number; comment?: string; userIds: string[];
   };
+  if (!Number.isSafeInteger(odo) || odo <= 0 || odo > 2147483647 ||
+      !Number.isSafeInteger(distance) || distance <= 0 || distance > 2147483647 ||
+      !Number.isFinite(cost) || cost < 0 || !Array.isArray(userIds) || userIds.length === 0 ||
+      userIds.some(userId => typeof userId !== 'string' || !userId) || new Set(userIds).size !== userIds.length ||
+      (comment !== undefined && typeof comment !== 'string')) {
+    res.status(400).json({ error: 'Ogiltig mätarställning, sträcka, kostnad eller deltagare' });
+    return;
+  }
   const existing = await prisma.trip.findUnique({ where: { id } });
   if (!existing) { res.status(404).json({ error: 'Resa hittades inte' }); return; }
   if (existing.byUserId !== req.user!.id && !req.user!.isAdmin) {
@@ -184,6 +198,10 @@ router.put('/:id', async (req: Request, res: Response) => {
   }
 
   const trip = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Car" WHERE id = ${existing.carId} FOR UPDATE`;
+    const current = await tx.trip.findUnique({ where: { id } });
+    if (!current) return null;
+    if (current.byUserId !== req.user!.id && !req.user!.isAdmin) return null;
     await tx.tripUser.deleteMany({ where: { tripId: id } });
     return tx.trip.update({
       where: { id },
@@ -191,6 +209,7 @@ router.put('/:id', async (req: Request, res: Response) => {
       include: tripInclude,
     });
   });
+  if (!trip) { res.status(409).json({ error: 'Resan har ändrats eller raderats' }); return; }
   const serialized = serializeTrip(trip);
   sendEvent(TRIPS_CHANNEL, 'update', serialized);
   res.json(serialized);
@@ -198,13 +217,13 @@ router.put('/:id', async (req: Request, res: Response) => {
 
 router.delete('/:id', async (req: Request, res: Response) => {
   const { id } = req.params;
-  const existing = await prisma.trip.findUnique({ where: { id } });
-  if (!existing) { res.status(404).json({ error: 'Resa hittades inte' }); return; }
-  if (existing.byUserId !== req.user!.id && !req.user!.isAdmin) {
-    res.status(403).json({ error: 'Åtkomst nekad' }); return;
+  try {
+    await deleteLatestTrip(id, { id: req.user!.id, isAdmin: req.user!.isAdmin });
+  } catch (error) {
+    if (!(error instanceof TripDeletionError)) throw error;
+    res.status(error.httpStatus).json({ error: error.message });
+    return;
   }
-  await prisma.trip.delete({ where: { id } });
-  sendEvent(TRIPS_CHANNEL, 'remove', { id });
   res.json({ id });
 });
 
